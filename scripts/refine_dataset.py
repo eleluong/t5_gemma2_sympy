@@ -176,6 +176,14 @@ def mechanical_check_row(row: dict[str, Any], timeout_s: float) -> tuple[bool, s
         row["target"] = code
         return True, "ok"
 
+    if task_type == "word_to_equations":
+        res = verify_sympy_code(code, expected_repr=row.get("expected_repr"), eval_mode=row.get("eval_mode", "expr_eq"), timeout_s=timeout_s)
+        if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
+            return False, f"word_to_equations_fail:{res['error']}"
+        row["prompt"] = build_prompt(task_type, row["lang"], {"problem": row["problem"]})
+        row["target"] = row["text_solution"]
+        return True, "ok"
+
     if task_type in {"sympy_solve", "sympy_word_problem", "sympy_latex_to_sympy"}:
         res = verify_sympy_code(code, expected_repr=row.get("expected_repr"), eval_mode=row.get("eval_mode", "expr_eq"), timeout_s=timeout_s)
         if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
@@ -188,7 +196,9 @@ def mechanical_check_row(row: dict[str, Any], timeout_s: float) -> tuple[bool, s
         res = verify_sympy_code(code, expected_repr=row.get("expected_repr"), eval_mode=row.get("eval_mode", "expr_eq"), timeout_s=timeout_s)
         if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
             return False, f"{task_type}_fail:{res['error']}"
-        row["prompt"] = build_prompt(task_type, row["lang"], {"sympy_code": code})
+        comp_res = str(res.get("result_repr") or row.get("expected_repr", ""))
+        row["computed_result"] = comp_res
+        row["prompt"] = build_prompt(task_type, row["lang"], {"sympy_code": code, "computed_result": comp_res})
         row["target"] = row["text_solution"]
         return True, "ok"
 

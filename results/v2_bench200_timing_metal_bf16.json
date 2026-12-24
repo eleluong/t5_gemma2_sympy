@@ -1,0 +1,23 @@
+{
+  "model_dir": "checkpoints/t5_gemma2_270m_270m_sympy",
+  "device": "Metal(MetalDevice(DeviceId(1)))",
+  "dtype": "BF16",
+  "quant_mode": "None",
+  "vision_loaded": false,
+  "text_weight_mb": 702.5,
+  "gpu_weight_mb": 702.5,
+  "load_ms": 4841.862125000001,
+  "num_tasks": 200,
+  "few_shot": 0,
+  "max_new_tokens": 192,
+  "total_input_tokens": 38753,
+  "total_output_tokens": 22733,
+  "mean_encode_ms": 34.87724914999999,
+  "mean_ttft_ms": 202.94991683999993,
+  "mean_decode_ms": 6197.370391850001,
+  "mean_total_ms": 6232.247641000004,
+  "p50_total_ms": 4959.749042,
+  "p95_total_ms": 14888.559917,
+  "mean_decode_tok_per_sec": 24.78623924196292,
+  "aggregate_decode_tok_per_sec": 18.340843424410757
+}

@@ -93,14 +93,14 @@ _NATURAL_TEMPLATES: dict[str, dict[str, list[str]]] = {
     },
     "sympy_to_math_solution": {
         "en": [
-            "Convert the following SymPy code into a natural, human-readable step-by-step mathematical solution (do not just describe Python syntax) and state the final answer.\n\nSymPy code:\n{sympy_code}",
-            "Write a clear textbook-style math solution corresponding to this SymPy code:\n{sympy_code}",
-            "Back-translate this SymPy snippet into a normal step-by-step math derivation with the final answer:\n{sympy_code}",
+            "Using the SymPy code and its exact computed result below, write a natural, human-readable step-by-step mathematical solution (do not just describe Python syntax) ending with the verified answer.\n\nSymPy code:\n{sympy_code}\n\nComputed result:\n{computed_result}",
+            "Write a clear textbook-style math solution from this SymPy code and its verified output:\n\nSymPy code:\n{sympy_code}\n\nComputed result:\n{computed_result}",
+            "Back-translate this SymPy snippet and computed result into a normal step-by-step math derivation:\n\nSymPy code:\n{sympy_code}\n\nComputed result:\n{computed_result}",
         ],
         "vi": [
-            "Chuyển đoạn mã SymPy sau thành lời giải toán học tự nhiên từng bước (dễ hiểu như lời giải trong sách, không chỉ mô tả cú pháp Python) và nêu rõ đáp án cuối cùng.\n\nMã SymPy:\n{sympy_code}",
-            "Viết lại đoạn code SymPy dưới đây thành lời giải toán bình thường từng bước:\n{sympy_code}",
-            "Dịch ngược mã SymPy sau thành bài giải toán dễ hiểu, kèm đáp án cuối:\n{sympy_code}",
+            "Dựa vào đoạn mã SymPy và kết quả tính được bên dưới, hãy viết lời giải toán học tự nhiên từng bước (dễ hiểu như lời giải trong sách, không chỉ mô tả cú pháp Python) kết thúc bằng đáp án đã tính.\n\nMã SymPy:\n{sympy_code}\n\nKết quả tính được:\n{computed_result}",
+            "Viết lại đoạn code SymPy và kết quả chạy được dưới đây thành lời giải toán bình thường từng bước:\n\nMã SymPy:\n{sympy_code}\n\nKết quả tính được:\n{computed_result}",
+            "Dịch ngược mã SymPy cùng kết quả tính được sau thành bài giải toán dễ hiểu:\n\nMã SymPy:\n{sympy_code}\n\nKết quả tính được:\n{computed_result}",
         ],
     },
 }
@@ -183,6 +183,18 @@ def build_prompt(
             "that assigns the final answer to `result`.\n\n"
             f"Problem:\n{payload['problem']}"
         )
+    if task_type == "word_to_equations":
+        if lang == "vi":
+            return (
+                header
+                + "Đọc bài toán thực tế sau và trích xuất rõ các biến, điều kiện và hệ phương trình/biểu thức toán học cần giải (không cần viết code Python).\n\n"
+                f"Bài toán:\n{payload['problem']}"
+            )
+        return (
+            header
+            + "Read the applied word problem below and extract the variables, domain constraints, and mathematical equations/expressions to solve (plain math text, no Python code).\n\n"
+            f"Problem:\n{payload['problem']}"
+        )
     if task_type == "sympy_word_problem":
         if lang == "vi":
             return (
@@ -257,18 +269,21 @@ def build_prompt(
         )
 
     if task_type == "sympy_explain":
+        comp_res = payload.get("computed_result", "")
         if lang == "vi":
+            res_block = f"\n\nKết quả tính được:\n{comp_res}" if comp_res else ""
             return (
                 header
                 + "Giải thích ngắn gọn bằng tiếng Việt đoạn mã SymPy sau làm gì, "
                 "các bước toán học chính và kết quả cuối cùng.\n\n"
-                f"Mã SymPy:\n{payload['sympy_code']}"
+                f"Mã SymPy:\n{payload['sympy_code']}{res_block}"
             )
+        res_block = f"\n\nComputed result:\n{comp_res}" if comp_res else ""
         return (
             header
             + "Briefly explain in English what the following SymPy code computes, "
             "the key mathematical steps, and the final result.\n\n"
-            f"SymPy code:\n{payload['sympy_code']}"
+            f"SymPy code:\n{payload['sympy_code']}{res_block}"
         )
     raise ValueError(f"Unknown task_type: {task_type}")
 
@@ -413,6 +428,19 @@ def build_generation_user_prompt(
             "}"
         )
 
+    if task_type == "word_to_equations":
+        return common + (
+            "Create a realistic applied word problem AND its clean intermediate mathematical formulation (explicit variables, constraints, and equations/expressions BEFORE solving), plus the verified SymPy code.\n"
+            "Return JSON with exact keys:\n"
+            "{\n"
+            '  "problem": "A clear applied word problem in the target language.",\n'
+            '  "text_solution": "Explicit variable definitions, domain constraints, and equations to solve (Step 1 of modeling, concise math text in the target language).",\n'
+            '  "sympy_code": "import sympy as sp\\n...\\nresult = ...",\n'
+            '  "expected_repr": "Valid SymPy Python expression matching `result`",\n'
+            '  "eval_mode": "one of: expr_eq | set_eq | dict_eq | ineq_eq | exact"\n'
+            "}"
+        )
+
     if task_type == "sympy_word_problem":
         return common + (
             "Create a realistic, self-contained applied word problem (physics, motion/rates, finance, geometry, probability, optimization, or real-life scenario) matching the topic and level.\n"
@@ -513,10 +541,13 @@ def build_slot_plan(
     start_index: int = 0,
     split: str = "train",
     allowed_tasks: list[str] | None = None,
+    allowed_topics: list[str] | None = None,
     forced_level: str | None = None,
     forced_complexity: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build a balanced EN/VI, 60% K-12 / 40% Uni, multi-axis slot plan."""
+    from taxonomy import COMPLEXITY_TO_DIFFICULTY, COMPLEXITY_WEIGHTS, NOTATION_STYLES_EN, NOTATION_STYLES_VI, TASK_DEFAULT_SKILL, TOPICS
+
     task_weights = {t: w for t, w in TASK_WEIGHTS.items() if (not allowed_tasks or t in allowed_tasks)}
     if not task_weights:
         raise ValueError(f"No valid tasks selected from: {allowed_tasks}")
@@ -538,7 +569,25 @@ def build_slot_plan(
         idx = start_index + i
         lang = langs[i]
         task_type = task_keys[i % len(task_keys)] if use_round_robin else weighted_choice(rng, task_weights)
-        axes = sample_slot_axes(rng, task_type=task_type, lang=lang, level=forced_level, complexity=forced_complexity)
+        if allowed_topics:
+            valid_topics = [t for t in allowed_topics if t in TOPICS]
+            if not valid_topics:
+                raise ValueError(f"No valid topics in --topics: {allowed_topics}")
+            topic_key = rng.choice(valid_topics)
+            tmeta = TOPICS[topic_key]
+            comp = forced_complexity or weighted_choice(rng, COMPLEXITY_WEIGHTS)
+            axes = {
+                "level": tmeta["level"],
+                "topic": topic_key,
+                "category": tmeta["legacy_category"],
+                "subtopic": rng.choice(tmeta["subtopics"]),
+                "skill": TASK_DEFAULT_SKILL.get(task_type, rng.choice(tmeta["skills"])),
+                "complexity": comp,
+                "difficulty": COMPLEXITY_TO_DIFFICULTY[comp],
+                "notation_style": rng.choice(NOTATION_STYLES_VI if lang == "vi" else NOTATION_STYLES_EN),
+            }
+        else:
+            axes = sample_slot_axes(rng, task_type=task_type, lang=lang, level=forced_level, complexity=forced_complexity)
 
         v_valid: bool | None = None
         bad_step_index: int | None = None
@@ -686,6 +735,26 @@ def validate_and_build_row(
             "eval_method": "mechanical",
         }
 
+    elif task_type == "word_to_equations":
+        problem = str(data.get("problem", "")).strip()
+        if not problem:
+            return None, "missing_problem"
+        res = verify_sympy_code(sympy_code, expected_repr=expected_repr, eval_mode=eval_mode, timeout_s=timeout_s)
+        if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
+            return None, f"word_to_equations_failed:{res['error']}"
+        prompt = build_prompt(task_type, lang, {"problem": problem})
+        row = {
+            **base,
+            "prompt": prompt,
+            "problem": problem,
+            "text_solution": text_solution,
+            "sympy_code": sympy_code,
+            "target": text_solution,
+            "expected_repr": expected_repr,
+            "eval_mode": eval_mode,
+            "eval_method": "llm_judge",
+        }
+
     elif task_type in {"sympy_solve", "sympy_word_problem", "sympy_latex_to_sympy"}:
         problem = str(data.get("problem", "")).strip()
         if not problem:
@@ -745,12 +814,14 @@ def validate_and_build_row(
         res = verify_sympy_code(sympy_code, expected_repr=expected_repr, eval_mode=eval_mode, timeout_s=timeout_s)
         if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
             return None, f"{task_type}_code_failed:{res['error']}"
-        prompt = build_prompt(task_type, lang, {"sympy_code": sympy_code})
+        comp_res = str(res.get("result_repr") or expected_repr)
+        prompt = build_prompt(task_type, lang, {"sympy_code": sympy_code, "computed_result": comp_res})
         row = {
             **base,
             "prompt": prompt,
             "text_solution": text_solution,
             "sympy_code": sympy_code,
+            "computed_result": comp_res,
             "target": text_solution,
             "expected_repr": expected_repr,
             "eval_mode": eval_mode,
@@ -942,6 +1013,7 @@ async def run_generation(args: argparse.Namespace) -> None:
             start_index=slot_start,
             split=args.split,
             allowed_tasks=args.tasks,
+            allowed_topics=args.topics,
             forced_level=args.level,
             forced_complexity=args.complexity,
         )
@@ -1035,13 +1107,14 @@ def main() -> None:
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tasks", nargs="*", default=None, help="Optional subset of task types")
+    parser.add_argument("--topics", nargs="*", default=None, help="Optional subset of topics (e.g. uni_ode uni_linear_algebra)")
     parser.add_argument("--level", choices=["k12_middle", "k12_high", "university"], default=None)
     parser.add_argument("--complexity", choices=["L1_direct", "L2_multistep", "L3_constrained", "L4_synthesis"], default=None)
     parser.add_argument("--max-skeleton-repeats", type=int, default=15, help="Cap identical AST skeletons per (task, topic); 0 disables")
     parser.add_argument("--check-token-len", action="store_true", help="Drop rows exceeding tokenizer lengths")
     parser.add_argument("--tokenizer-model", type=str, default="google/t5gemma-2-270m-270m")
-    parser.add_argument("--max-input-len", type=int, default=512)
-    parser.add_argument("--max-target-len", type=int, default=256)
+    parser.add_argument("--max-input-len", type=int, default=768)
+    parser.add_argument("--max-target-len", type=int, default=512)
     parser.add_argument(
         "--dedup-against",
         type=Path,

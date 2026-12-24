@@ -319,12 +319,27 @@ def _expr_equiv(res: Any, exp: Any, sp: Any) -> bool:
     # Dicts
     if isinstance(res, dict) and isinstance(exp, dict):
         return _dicts_equiv(res, exp, sp)
-    # SymPy Equality
-    if hasattr(sp, "Equality") and isinstance(res, sp.Equality) and isinstance(exp, sp.Equality):
-        try:
-            return bool(sp.simplify(res.lhs - exp.lhs) == 0 and sp.simplify(res.rhs - exp.rhs) == 0)
-        except Exception:  # noqa: BLE001
-            return str(res) == str(exp)
+    # Unwrap single-element list/tuple/FiniteSet vs scalar (e.g. [5] vs 5)
+    if hasattr(sp, "FiniteSet"):
+        if isinstance(res, sp.FiniteSet) and len(res) == 1 and not isinstance(exp, (list, tuple, set, sp.Set)):
+            return _expr_equiv(next(iter(res)), exp, sp)
+        if isinstance(exp, sp.FiniteSet) and len(exp) == 1 and not isinstance(res, (list, tuple, set, sp.Set)):
+            return _expr_equiv(res, next(iter(exp)), sp)
+    if isinstance(res, (list, tuple)) and len(res) == 1 and not isinstance(exp, (list, tuple, set)):
+        return _expr_equiv(res[0], exp, sp)
+    if isinstance(exp, (list, tuple)) and len(exp) == 1 and not isinstance(res, (list, tuple, set)):
+        return _expr_equiv(res, exp[0], sp)
+    # SymPy Equality vs Equality OR Equality vs RHS expression (common in ODE/solve)
+    if hasattr(sp, "Equality"):
+        if isinstance(res, sp.Equality) and isinstance(exp, sp.Equality):
+            try:
+                return bool(sp.simplify(res.lhs - exp.lhs) == 0 and sp.simplify(res.rhs - exp.rhs) == 0)
+            except Exception:  # noqa: BLE001
+                return str(res) == str(exp)
+        if isinstance(res, sp.Equality) and not isinstance(exp, sp.Equality):
+            return _expr_equiv(res.rhs, exp, sp)
+        if isinstance(exp, sp.Equality) and not isinstance(res, sp.Equality):
+            return _expr_equiv(res, exp.rhs, sp)
     # SymPy expressions
     try:
         diff = sp.simplify(res - exp)
@@ -344,6 +359,10 @@ def _expr_equiv(res: Any, exp: Any, sp: Any) -> bool:
 
 
 def _dicts_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    if isinstance(res, (list, tuple)) and len(res) == 1 and isinstance(res[0], dict):
+        res = res[0]
+    if isinstance(exp, (list, tuple)) and len(exp) == 1 and isinstance(exp[0], dict):
+        exp = exp[0]
     if not isinstance(res, dict) or not isinstance(exp, dict):
         return False
     if len(res) != len(exp):
@@ -764,7 +783,7 @@ def audit_dataset(path: Path, timeout_s: float = 3.0) -> int:
         eval_mode = row.get("eval_mode", "expr_eq")
         expected_repr = row.get("expected_repr")
 
-        if task_type in {"sympy_explain", "sympy_to_math_solution"}:
+        if task_type in {"sympy_explain", "sympy_to_math_solution", "word_to_equations"}:
             res = verify_sympy_code(code, expected_repr=None, eval_mode="exact", timeout_s=timeout_s)
             passed = res["syntax_ok"] and res["exec_ok"]
         elif task_type in {"sympy_verify_solution", "sympy_prove_identity"}:

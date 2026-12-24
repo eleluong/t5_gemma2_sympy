@@ -311,14 +311,22 @@ async def backtranslate_one(
             "eval_method": "mechanical",
         }
     )
-    # 2. Back-translated sympy_to_math_solution (SymPy -> natural human math solution)
+    # 2. Back-translated sympy_to_math_solution (SymPy + executed result -> natural human math solution)
+    comp_res = str(row.get("computed_result") or row.get("expected_repr", ""))
     out.append(
         {
             **base,
             "id": f"bt_s2m_{row['id']}",
             "task_type": "sympy_to_math_solution",
             "skill": "explain_and_translate",
-            "prompt": build_prompt("sympy_to_math_solution", lang, {"sympy_code": code}, rng=rng, use_header=(rng.random() < 0.6)),
+            "computed_result": comp_res,
+            "prompt": build_prompt(
+                "sympy_to_math_solution",
+                lang,
+                {"sympy_code": code, "computed_result": comp_res},
+                rng=rng,
+                use_header=(rng.random() < 0.6),
+            ),
             "problem": nat_prob,
             "text_solution": nat_sol,
             "target": nat_sol,

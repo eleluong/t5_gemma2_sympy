@@ -10,7 +10,7 @@ use t5gemma2_model::{
     generate, generate_with_hook_and_stop, parse_compute_type, select_device, GenerationConfig,
     LoadOptions, NoopHook, SummaryCollector, T5Gemma2ForConditionalGeneration,
 };
-use tokenizers::Tokenizer;
+use tokenizers::{Tokenizer, TruncationParams};
 
 #[derive(Parser, Debug)]
 #[command(name = "t5gemma2-bench", about = "Run T5Gemma 2 Rust/Candle on JSONL tasks and measure latency/throughput")]
@@ -51,8 +51,12 @@ struct Args {
     #[arg(long, default_value_t = false)]
     profile: bool,
 
+    /// Max input tokens (overrides tokenizer.json default truncation).
+    #[arg(long, default_value_t = 768)]
+    max_input_tokens: usize,
+
     /// Max new tokens to generate per task.
-    #[arg(long, default_value_t = 96)]
+    #[arg(long, default_value_t = 512)]
     max_new_tokens: usize,
 
     /// Sampling temperature (0.0 = greedy).
@@ -126,7 +130,7 @@ struct BenchSummary {
 
 fn build_prompt(task: &TaskRow, demos: &[&TaskRow]) -> String {
     if demos.is_empty() {
-        return format!("{}\n\nSymPy:\n", task.prompt);
+        return task.prompt.clone();
     }
     let mut s = String::from(
         "Translate each step-by-step mathematical solution into executable SymPy Python code assigning the final answer to `result`.\n\n",
@@ -177,8 +181,14 @@ fn main() -> anyhow::Result<()> {
 
     let t_load = Instant::now();
     let tokenizer_path = args.model_dir.join("tokenizer.json");
-    let tokenizer = Tokenizer::from_file(&tokenizer_path)
+    let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!("failed to load tokenizer {}: {e}", tokenizer_path.display()))?;
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length: args.max_input_tokens,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow::anyhow!("failed to configure tokenizer truncation: {e}"))?;
     let model = T5Gemma2ForConditionalGeneration::from_dir_with_options(
         &args.model_dir,
         &device,

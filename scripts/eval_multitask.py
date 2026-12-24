@@ -19,6 +19,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,7 @@ async def run_eval(args: argparse.Namespace) -> None:
     by_complexity = defaultdict(lambda: {"n": 0, "pass": 0})
     by_skill = defaultdict(lambda: {"n": 0, "pass": 0})
     by_topic = defaultdict(lambda: {"n": 0, "pass": 0})
+    by_style = defaultdict(lambda: {"n": 0, "pass": 0})
 
     judge_queue: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     detailed: list[dict[str, Any]] = []
@@ -143,7 +145,8 @@ async def run_eval(args: argparse.Namespace) -> None:
         complexity = gold.get("complexity")
         skill = gold.get("skill")
         topic = gold.get("topic")
-        eval_method = gold.get("eval_method", "llm_judge" if task_type == "sympy_explain" else "mechanical")
+        style = gold.get("notation_style")
+        eval_method = gold.get("eval_method", "llm_judge" if task_type in {"sympy_explain", "sympy_to_math_solution", "word_to_equations"} else "mechanical")
         target = gold.get("target", gold.get("sympy_code", ""))
 
         n += 1
@@ -159,6 +162,8 @@ async def run_eval(args: argparse.Namespace) -> None:
             by_skill[skill]["n"] += 1
         if topic:
             by_topic[topic]["n"] += 1
+        if style:
+            by_style[style]["n"] += 1
 
         if normalize_code(pred) == normalize_code(target):
             exact_match += 1
@@ -222,6 +227,8 @@ async def run_eval(args: argparse.Namespace) -> None:
                     by_skill[skill]["pass"] += 1
                 if topic:
                     by_topic[topic]["pass"] += 1
+                if style:
+                    by_style[style]["pass"] += 1
                 record["passed"] = True
             elif args.llm_judge_fallback and client is not None:
                 judge_queue.append((gold, pred, record))
@@ -260,6 +267,8 @@ async def run_eval(args: argparse.Namespace) -> None:
                     by_skill[gold["skill"]]["pass"] += 1
                 if gold.get("topic"):
                     by_topic[gold["topic"]]["pass"] += 1
+                if gold.get("notation_style"):
+                    by_style[gold["notation_style"]]["pass"] += 1
                 record["passed"] = True
 
     print(f"\n=== Multi-Task Bilingual SymPy Evaluation ({args.preds.name}) ===")
@@ -311,6 +320,12 @@ async def run_eval(args: argparse.Namespace) -> None:
             s = by_topic[tp]
             print(f"  {tp:<28} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
 
+    if by_style:
+        print("\n--- By Notation Style ---")
+        for st in sorted(by_style):
+            s = by_style[st]
+            print(f"  {st:<26} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
+
     print("\n--- By Difficulty ---")
     for d in ["easy", "medium", "hard"]:
         if d in by_diff:
@@ -322,9 +337,30 @@ async def run_eval(args: argparse.Namespace) -> None:
         s = by_cat[c]
         print(f"  {c:<22} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
 
+    if args.compare is not None and args.compare.exists():
+        base = json.loads(args.compare.read_text(encoding="utf-8"))
+        base_ov = base.get("overall_pct", 0.0) * 100.0
+        cur_ov = (100.0 * overall_pass / max(1, n))
+        base_mech = 100.0 * base.get("mech_pass", 0) / max(1, base.get("mech_total", 1))
+        cur_mech = 100.0 * mech_pass / max(1, mech_total)
+        print(f"\n=== Delta vs Baseline ({args.compare.name}) ===")
+        print(f"  Overall Pass:    {base_ov:5.1f}% -> {cur_ov:5.1f}% ({cur_ov - base_ov:+5.1f} pp)")
+        print(f"  Mechanical Pass: {base_mech:5.1f}% -> {cur_mech:5.1f}% ({cur_mech - base_mech:+5.1f} pp)")
+        base_tasks = base.get("by_task", {})
+        for t in sorted(set(by_task) | set(base_tasks)):
+            bp = 100.0 * base_tasks.get(t, {}).get("pass", 0) / max(1, base_tasks.get(t, {}).get("n", 1)) if t in base_tasks else None
+            cp = 100.0 * by_task[t]["pass"] / max(1, by_task[t]["n"]) if t in by_task else None
+            if bp is not None and cp is not None:
+                print(f"  {t:<24} {bp:5.1f}% -> {cp:5.1f}% ({cp - bp:+5.1f} pp)")
+
     if args.out_report is not None:
         args.out_report.parent.mkdir(parents=True, exist_ok=True)
         summary = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "model": args.model,
+            "checkpoint_sha": args.checkpoint_sha,
+            "max_input_len": args.max_input_len,
+            "max_new_tokens": args.max_new_tokens,
             "preds": str(args.preds),
             "tasks": str(args.tasks),
             "evaluated": n,
@@ -344,6 +380,7 @@ async def run_eval(args: argparse.Namespace) -> None:
             "by_complexity": dict(by_complexity),
             "by_skill": dict(by_skill),
             "by_topic": dict(by_topic),
+            "by_style": dict(by_style),
             "details": detailed,
         }
         args.out_report.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -355,6 +392,11 @@ def main() -> None:
     parser.add_argument("--tasks", type=Path, required=True)
     parser.add_argument("--preds", type=Path, required=True)
     parser.add_argument("--out-report", type=Path, default=None)
+    parser.add_argument("--compare", type=Path, default=None, help="Optional baseline report JSON to print side-by-side deltas")
+    parser.add_argument("--model", type=str, default="unknown")
+    parser.add_argument("--checkpoint-sha", type=str, default="unknown")
+    parser.add_argument("--max-input-len", type=int, default=768)
+    parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--judge-model", type=str, default=None)

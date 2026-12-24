@@ -202,8 +202,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
-    parser.add_argument("--max-input-len", type=int, default=512)
-    parser.add_argument("--max-target-len", type=int, default=256)
+    parser.add_argument("--max-input-len", type=int, default=768)
+    parser.add_argument("--max-target-len", type=int, default=512)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--dtype", type=str, default="auto")
     parser.add_argument("--grad-checkpointing", action="store_true")
@@ -216,6 +216,9 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     device = select_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     dtype = select_dtype(args.dtype, device)
     lr = args.lr if args.lr is not None else (2e-4 if args.mode == "lora" else 5e-5)
 
@@ -240,8 +243,9 @@ def main() -> None:
     val_ds = SymPySeq2SeqDataset(val_rows, tokenizer, args.max_input_len, args.max_target_len) if val_rows else None
 
     collate = make_collate_fn(tokenizer.pad_token_id)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate) if val_ds else None
+    pin = device.type == "cuda"
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate, pin_memory=pin)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate, pin_memory=pin) if val_ds else None
 
     model = AutoModelForSeq2SeqLM.from_pretrained(args.model, dtype=dtype)
     model = model.to(dtype=dtype)
@@ -281,10 +285,12 @@ def main() -> None:
     total_opt_steps = args.max_steps if args.max_steps is not None else (steps_per_epoch * args.epochs)
     warmup_steps = max(0, int(total_opt_steps * args.warmup_ratio))
 
+    opt_kwargs: dict[str, Any] = {"lr": lr, "weight_decay": args.weight_decay}
+    if device.type == "cuda":
+        opt_kwargs["fused"] = True
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
-        lr=lr,
-        weight_decay=args.weight_decay,
+        **opt_kwargs,
     )
     scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps)
 

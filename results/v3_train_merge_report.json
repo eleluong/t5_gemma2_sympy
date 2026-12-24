@@ -1,0 +1,105 @@
+{
+  "inputs": [
+    "data/train_v3_base.jsonl",
+    "data/v3_harvested_fix.jsonl",
+    "data/v3_targeted_refined.jsonl"
+  ],
+  "outputs": {
+    "train": "data/train_v3.jsonl",
+    "val": "/tmp/unused_val.jsonl",
+    "benchmark": "/tmp/unused_bench.jsonl"
+  },
+  "filter_stats": {
+    "total_read": 8371,
+    "dropped_excluded": 349,
+    "dropped_too_long": 40
+  },
+  "overlaps": {
+    "dedup_hash": 0,
+    "problem_hash": 0,
+    "problem_group_id": 0
+  },
+  "splits": {
+    "train": {
+      "name": "train",
+      "count": 7982,
+      "groups": 3300,
+      "k12_pct": 66.9,
+      "by_lang": {
+        "en": 3918,
+        "vi": 4064
+      },
+      "by_level": {
+        "k12_high": 3311,
+        "k12_middle": 2027,
+        "university": 2644
+      },
+      "by_complexity": {
+        "L1_direct": 2131,
+        "L2_multistep": 3742,
+        "L3_constrained": 1696,
+        "L4_synthesis": 413
+      },
+      "by_task": {
+        "sympy_explain": 67,
+        "sympy_fix": 892,
+        "sympy_latex_to_sympy": 778,
+        "sympy_prove_identity": 280,
+        "sympy_solve": 2507,
+        "sympy_to_math_solution": 950,
+        "sympy_translate": 1260,
+        "sympy_verify_solution": 661,
+        "sympy_verify_step": 77,
+        "sympy_word_problem": 336,
+        "word_to_equations": 174
+      },
+      "by_skill": {
+        "compute_symbolic": 1544,
+        "debug_sympy_code": 892,
+        "enforce_domain_constraints": 279,
+        "explain_and_translate": 3500,
+        "geometric_algebraization": 48,
+        "localize_step_error": 77,
+        "model_word_problem": 600,
+        "parametric_reasoning": 75,
+        "prove_or_counterexample": 306,
+        "verify_and_audit": 661
+      },
+      "by_style": {
+        "casual_student_phrasing": 884,
+        "clean_latex": 2460,
+        "mixed_chat_informal": 1267,
+        "plain_ascii": 1117,
+        "sat_ap_exam_style": 189,
+        "spoken_word_form": 1236,
+        "unicode_math": 404,
+        "vi_thcs_textbook_style": 244,
+        "vi_thpt_exam_style": 181
+      }
+    },
+    "val": {
+      "name": "val",
+      "count": 0,
+      "groups": 0,
+      "k12_pct": 0.0,
+      "by_lang": {},
+      "by_level": {},
+      "by_complexity": {},
+      "by_task": {},
+      "by_skill": {},
+      "by_style": {}
+    },
+    "benchmark": {
+      "name": "benchmark",
+      "count": 0,
+      "groups": 0,
+      "k12_pct": 0.0,
+      "by_lang": {},
+      "by_level": {},
+      "by_complexity": {},
+      "by_task": {},
+      "by_skill": {},
+      "by_style": {}
+    }
+  }
+}
