@@ -1,0 +1,1289 @@
+{
+  "input": "data/benchmark_raw.jsonl",
+  "output": "data/benchmark_refined_all.jsonl",
+  "total_in": 230,
+  "total_out": 227,
+  "counts": {
+    "kept": 182,
+    "refined": 45,
+    "dropped": 3
+  },
+  "elapsed_s": 28.45,
+  "logs": [
+    {
+      "id": "benchmark_00000",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00001",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00002",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00003",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00004",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00005",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00006",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction/contradiction: calculates discriminant as 4 (positive) but actual discriminant is -4. The text claims 'Since the discriminant is positive' which contradicts the correct math, but more importantly, for a 'confident student attempt', it should consistently follow its own (wrong) logic or just present the wrong answer confidently without internal narration that reveals the error is known. However, the bigger issue is that the text says Delta = 4, then roots are 1 and 2. Let's check: if Delta=4, roots are (6±2)/4 = 2, 1. This is internally consistent with the *error*. But wait, the prompt says 'If is_valid == false... MUST NOT self-correct'. The current text doesn't self-correct explicitly like 'Wait', but it makes a calculation error ($36-40=4$). This is a valid 'student mistake'. \n\nHowever, looking at `sympy_code`: It checks if student roots satisfy the equation. $2(1)^2 - 6(1) + 5 = 1 \\neq 0$. So `satisfies_student_roots` is False. `result` becomes False. This matches `expected_repr`. \n\nIs there a problem? The `text_solution` has a clear arithmetic error ($36-40=4$). This is acceptable for a flawed solution. \n\nLet's re-read criterion 3: 'MUST read like a confident student attempt... MUST NOT self-correct... If it leaks/self-corrects, refine'. The current text does not say 'Wait' or 'Actually'. It confidently states the wrong discriminant and derives wrong roots. This seems okay.\n\nBUT, let's look closer at the `sympy_code`. It defines `delta = b**2 - 4*a*c` which is -4. Then `has_real_roots = delta >= 0` which is False. Then `result = bool(satisfies_student_roots and has_real_roots)`. Since `satisfies_student_roots` is False, result is False. This works.\n\nIs there any other issue? The category is `quadratic_equation`. Correct. Language is English. Correct.\n\nOne subtle point: In `text_solution`, the student calculates $\\Delta = 4$. Then computes roots. The roots 1 and 2 do NOT satisfy the original equation. The verification code correctly identifies this. \n\nHowever, often in these datasets, if the student makes an arithmetic error in the discriminant, they might still get complex numbers if they were careful, but here they got real numbers. The flaw is purely arithmetic. \n\nLet's check if the `text_solution` is too 'clean' about the error. It says 'First, I calculate... 36 - 40 = 4'. This is a standard student error. \n\nI will keep it unless there is a strict requirement to make the error more 'natural' or if the code is inefficient. The code is fine. \n\nWait, looking at the `sympy_code` again:\n`expr = a*x**2 + b*x + c`\n`student_roots = [1, 2]`\n`satisfies_student_roots = all(sp.simplify(expr.subs(x, r)) == 0 for r in student_roots)`\nThis evaluates to False because $2(1)^2-6(1)+5 = 1 \\neq 0$.\n`has_real_roots = delta >= 0` -> `-4 >= 0` -> False.\n`result = bool(False and False)` -> False.\n\nThe sample seems technically correct according to the rules. \n\nHowever, sometimes 'calc_error' implies the final answer is wrong, which it is. \n\nLet's double check if there are any hidden issues. \nThe problem asks for real values. The student provides real values. The true answer is no real solutions. The student is wrong. \n\nI will return `keep` as it meets all criteria. The student solution is confidently wrong due to an arithmetic slip, which is exactly what is requested for `is_valid=false`."
+      ]
+    },
+    {
+      "id": "benchmark_00007",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00008",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00009",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00012",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 5 column 3 (char 3378)"
+    },
+    {
+      "id": "benchmark_00013",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00014",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution is mathematically correct despite is_valid=false",
+        "sympy_code evaluates to True (correct answer) but expected_repr is False"
+      ],
+      "mech_reason": "mech_verify_fail:mismatch: got=True exp=False"
+    },
+    {
+      "id": "benchmark_00015",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00016",
+      "status": "refined",
+      "issues": [
+        "problem_hinting",
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "benchmark_00017",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00018",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00020",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00021",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00023",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00024",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00025",
+      "status": "refined",
+      "issues": [
+        "buggy_code syntax error: assignment in expression"
+      ]
+    },
+    {
+      "id": "benchmark_00026",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00027",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00028",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00029",
+      "status": "refined",
+      "issues": [
+        "text_solution_incomplete_answer"
+      ]
+    },
+    {
+      "id": "benchmark_00030",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00031",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00033",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00034",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00035",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00036",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution is mathematically correct but labeled as invalid (is_valid=false)",
+        "sympy_code evaluates to True because the claimed solution 11/7 is actually correct for the equation 9x-5=2x+16, contradicting expected_repr=False"
+      ],
+      "mech_reason": "mech_verify_fail:mismatch: got=True exp=False"
+    },
+    {
+      "id": "benchmark_00037",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00039",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00040",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00041",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00042",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00043",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00044",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00046",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00047",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00048",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00049",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00051",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00055",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00056",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00057",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00058",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'solve' instead of 'sp.solve', which is a NameError, not a logical math bug suitable for typical sympy_fix tasks. It should contain a subtle mathematical or structural error (e.g., wrong sign in equation definition) to be fixed."
+      ]
+    },
+    {
+      "id": "benchmark_00059",
+      "status": "refined",
+      "issues": [
+        "buggy_code syntax error: `sp.integrate(integrand = ...)` is invalid Python/SymPy syntax (keyword argument misuse). The code will raise a TypeError before even attempting the logic, making it a 'crash' rather than a 'logic bug' suitable for training. A better buggy version would have valid syntax but incorrect logic or result."
+      ]
+    },
+    {
+      "id": "benchmark_00060",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00061",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00062",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 5 column 438 (char 637)"
+    },
+    {
+      "id": "benchmark_00063",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error",
+        "sympy_code_logic_flaw"
+      ]
+    },
+    {
+      "id": "benchmark_00064",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00065",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00066",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00067",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "benchmark_00069",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00070",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00072",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00073",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00074",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00075",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00076",
+      "status": "refined",
+      "issues": [
+        "text_solution_incomplete_answer"
+      ]
+    },
+    {
+      "id": "benchmark_00077",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00078",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00079",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00080",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00081",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00082",
+      "status": "refined",
+      "issues": [
+        "text_solution_missing_final_answer"
+      ]
+    },
+    {
+      "id": "benchmark_00083",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 4 column 1360 (char 1397)"
+    },
+    {
+      "id": "benchmark_00084",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00085",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00087",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00088",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00089",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00090",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00091",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00093",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00094",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00095",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 9 column 44 (char 672)"
+    },
+    {
+      "id": "benchmark_00096",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00097",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00099",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00100",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00101",
+      "status": "refined",
+      "issues": [
+        "buggy_code has wrong sign in ODE definition (7/x**2 instead of -7/x**2)",
+        "buggy_code does not apply initial condition correctly (substitutes C1=0 arbitrarily instead of solving for it)"
+      ]
+    },
+    {
+      "id": "benchmark_00102",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00103",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00105",
+      "status": "refined",
+      "issues": [
+        "text_solution_incomplete"
+      ]
+    },
+    {
+      "id": "benchmark_00106",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00107",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "sympy_code uses hardcoded Python loop instead of SymPy solving capabilities"
+      ],
+      "mech_reason": "solve_fail:NotImplementedError: \nNo algorithms are implemented to solve equation Mod(2*k + 4, 7) - 3"
+    },
+    {
+      "id": "benchmark_00108",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00109",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary and self-correction ('However... Let's adjust...') which is inappropriate for a final solution.",
+        "problem statement in text_solution initially defines an invalid integral (undefined on part of domain) before correcting it, causing confusion."
+      ]
+    },
+    {
+      "id": "benchmark_00110",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00111",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00112",
+      "status": "refined",
+      "issues": [
+        "category_mismatch: Problem is algebra (quadratic equation), not number theory.",
+        "text_solution_incomplete: For sympy_explain, the text must explicitly state the final mathematical answer."
+      ]
+    },
+    {
+      "id": "benchmark_00113",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00114",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00115",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00116",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00117",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00118",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00119",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00121",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00122",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00123",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'dsolve' instead of 'sp.dsolve'",
+        "buggy_code returns the full equation object instead of just the RHS, which might be considered a bug depending on strictness, but the primary issue is the NameError."
+      ]
+    },
+    {
+      "id": "benchmark_00124",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00125",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00126",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00129",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00131",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00132",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00133",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00135",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00136",
+      "status": "refined",
+      "issues": [
+        "text_solution_inaccurate: Claims simplification performs polynomial division to express in standard format, but SymPy's simplify often leaves rational expressions as single fractions unless apart() or div() is used. The expected_repr confirms it stays as a single fraction.",
+        "text_solution_missing_final_answer: For sympy_explain, the text must explicitly state the exact final mathematical answer."
+      ]
+    },
+    {
+      "id": "benchmark_00137",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00138",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00139",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00140",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction/narration style ('First, I compute...', 'So, ...') which is acceptable but the final claim 'Thus, the only value for x is sqrt(22)' is a clear error. However, the prompt requires checking if it reads like a confident student attempt. It does. But let's check the sympy_code logic.",
+        "sympy_code: `set(correct_solutions) == {student_claimed_solution}`. `correct_solutions` from `sp.solve` for $x^2=22$ will be `[-sqrt(22), sqrt(22)]`. The set of correct solutions is `{-sqrt(22), sqrt(22)}`. The student claimed solution is `sqrt(22)`. The sets are not equal, so `is_valid` becomes `False`. This matches `expected_repr` and `is_valid` field. The code is logically sound for verification."
+      ]
+    },
+    {
+      "id": "benchmark_00141",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00142",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'solve' instead of 'sp.solve', which causes a NameError rather than a logical/mathematical bug suitable for 'sympy_fix'. The fix should be a subtle logic error or incorrect usage that produces wrong results, not just a missing namespace prefix."
+      ]
+    },
+    {
+      "id": "benchmark_00143",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00145",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00146",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00147",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00148",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00150",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00151",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00152",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00154",
+      "status": "refined",
+      "issues": [
+        "sympy_code_logic_weakness"
+      ]
+    },
+    {
+      "id": "benchmark_00155",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00156",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00157",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction hint ('lưu ý dấu trừ') which violates the 'confident student' rule for invalid solutions.",
+        "sympy_code uses Python float division (7/2) instead of SymPy Rational, potentially causing precision issues in simplification checks."
+      ]
+    },
+    {
+      "id": "benchmark_00158",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00159",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00160",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00161",
+      "status": "refined",
+      "issues": [
+        "sympy_code does not assign to 'result' variable as required by harness (it assigns to 'expr' then 'result', but the final line is an assignment, which is good, but let's check if it prints or just assigns. The prompt says 'reads the variable result directly'. The code `result = sp.simplify(expr)` is correct. However, `sp.simplify` might return a different form than `factor` or `cancel`. Let's verify if `simplify` yields exactly `7*(x - 1)**2/(x - 2)`. Often `simplify` on rational functions returns the expanded numerator/denominator or keeps it factored depending on version. `cancel` is more appropriate for simplifying rational expressions to lowest terms. Also, the text solution mentions domain restrictions, but the sympy code only computes the simplified expression. This is acceptable for `sympy_translate` if the goal is just the algebraic simplification, but using `cancel` is safer for rational expressions."
+      ]
+    },
+    {
+      "id": "benchmark_00163",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00164",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00165",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00166",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00168",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00169",
+      "status": "refined",
+      "issues": [
+        "problem_statement_mismatch",
+        "text_solution_inconsistency"
+      ]
+    },
+    {
+      "id": "benchmark_00170",
+      "status": "refined",
+      "issues": [
+        "sympy_code uses Python floats instead of SymPy Rational, leading to potential precision issues or incorrect type for exact verification.",
+        "sympy_code does not use symbolic variables (x) and solve/expand as typical for 'translate' tasks, though the algebraic logic is correct. Using `sp.Rational` ensures exact arithmetic."
+      ]
+    },
+    {
+      "id": "benchmark_00171",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00172",
+      "status": "refined",
+      "issues": [
+        "text_solution contains arithmetic error in partial fraction decomposition (A and B values are wrong)",
+        "expected_repr is missing the constant of integration +C, which is standard for indefinite integrals in sympy_solve tasks unless explicitly excluded by eval_mode logic (though expr_eq often ignores constants, it's safer to include or ensure consistency. However, looking at SymPy output `x + 8*log(x + 2)/3 + 16*log(x - 4)/3`, it does NOT include C. The text solution has a math error though.)"
+      ]
+    },
+    {
+      "id": "benchmark_00174",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 4 column 2744 (char 2781)"
+    },
+    {
+      "id": "benchmark_00177",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00178",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00179",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00180",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00181",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00182",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00183",
+      "status": "refined",
+      "issues": [
+        "sympy_code does not verify minimality",
+        "sympy_code only checks the candidate n=1, failing to prove it is the *smallest* positive integer"
+      ]
+    },
+    {
+      "id": "benchmark_00184",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00185",
+      "status": "kept_api_fallback",
+      "error": "Unterminated string starting at: line 4 column 5 (char 42)"
+    },
+    {
+      "id": "benchmark_00187",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00189",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00190",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00191",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00192",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'series' instead of 'sp.series'",
+        "buggy_code does not remove the Big-O term, so it wouldn't match expected_repr even if fixed"
+      ]
+    },
+    {
+      "id": "benchmark_00193",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00195",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00196",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00197",
+      "status": "refined",
+      "issues": [
+        "buggy_code_missing_import"
+      ]
+    },
+    {
+      "id": "benchmark_00198",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00199",
+      "status": "refined",
+      "issues": [
+        "text_solution_repetition_error"
+      ]
+    },
+    {
+      "id": "benchmark_00200",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00201",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00202",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "benchmark_00203",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00204",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00205",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00208",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00209",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00210",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00211",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses invalid Python syntax for exponentiation (`^` instead of `**`) and incorrect SymPy API usage (indexing a factored expression object).",
+        "sympy_code relies on a hardcoded loop with an arbitrary upper bound (10), which is not a robust symbolic solution, although it yields the correct answer for this specific case. A more general approach or at least a cleaner implementation is preferred."
+      ]
+    },
+    {
+      "id": "benchmark_00212",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00213",
+      "status": "refined",
+      "issues": [
+        "math_logic_error: The text solution describes an incorrect algorithm for finding the LCM of three numbers. It calculates GCD(7,9)=1 and then LCM(1,12)=12. While the final answer 12 happens to be correct for these specific numbers (since LCM(7,9,12) is indeed 12), the method 'LCM(GCD(a,b), c)' is mathematically invalid in general. The standard method is LCM(LCM(a,b), c). For example, if numbers were 4, 6, 8: GCD(4,6)=2, LCM(2,8)=8, but LCM(4,6,8)=24. The explanation teaches a wrong concept.",
+        "sympy_code_mismatch: The sympy code implements the same flawed logic `sp.lcm(sp.gcd(a, b), c)`. Although it yields the correct result for this specific case by coincidence, it reinforces the error. It should implement `sp.lcm(sp.lcm(a, b), c)`."
+      ]
+    },
+    {
+      "id": "benchmark_00216",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00217",
+      "status": "refined",
+      "issues": [
+        "text_solution is verbose and ends with meta-commentary about SymPy output instead of a clear mathematical conclusion.",
+        "problem statement asks for 'sum of complex roots' and 'real part', but the solution/code returns the list of roots. While `sympy_solve` often defaults to finding roots, the text should explicitly answer the specific questions asked (Sum = 11/5, Real Part = 11/10) or clarify that the code returns the roots themselves as the primary object of interest if that's the intended dataset format. Given `expected_repr` is the list of roots, the problem phrasing is slightly misleading if it strictly wants scalar values. However, usually in these datasets, 'solve' implies finding the set of solutions. I will refine the text to be cleaner and directly address the calculation while acknowledging the final output format."
+      ]
+    },
+    {
+      "id": "benchmark_00218",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00219",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00220",
+      "status": "refined",
+      "issues": [
+        "text_solution_incomplete",
+        "sympy_logic_flaw"
+      ]
+    },
+    {
+      "id": "benchmark_00222",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00224",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 6 column 792 (char 1515)"
+    },
+    {
+      "id": "benchmark_00225",
+      "status": "refined",
+      "issues": [
+        "text_solution_missing_explicit_answer"
+      ]
+    },
+    {
+      "id": "benchmark_00227",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 8 column 86 (char 581)"
+    },
+    {
+      "id": "benchmark_00229",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00230",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00231",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00232",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00233",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00234",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00235",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00236",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00237",
+      "status": "refined",
+      "issues": [
+        "text_solution self-corrects and narrates the error ('However, if I made a sign error...'), violating the requirement for a confident flawed student attempt.",
+        "sympy_code logic is convoluted; it checks if the *flawed* roots satisfy the equation (which they won't), but the text implies the student believes these are the solutions. The verification should check if the student's claimed final answer matches the correct mathematical truth or simply verify the claim 'x = ... are solutions' against the original equation."
+      ]
+    },
+    {
+      "id": "benchmark_00238",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00239",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 5 column 1469 (char 1762)"
+    },
+    {
+      "id": "benchmark_00240",
+      "status": "refined",
+      "issues": [
+        "sympy_code_result_type_mismatch",
+        "text_solution_inconsistency"
+      ]
+    },
+    {
+      "id": "benchmark_00241",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00243",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00244",
+      "status": "refined",
+      "issues": [
+        "terminology_error: 'Tích phân từng phần' (Integration by Parts) is incorrectly used for simple polynomial integration. It should be 'Tính tích phân từng hạng tử' or just 'Áp dụng quy tắc tuyến tính và lũy thừa'.",
+        "sympy_code_incomplete: The code calculates `result` but does not assign it to the variable expected by the harness if the harness looks for a specific output, though usually `result` is fine. However, strictly speaking, `sp.integrate` returns the antiderivative without C. Adding C manually is correct for representation, but the text solution's terminology error is the main issue."
+      ]
+    },
+    {
+      "id": "benchmark_00245",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00246",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00247",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00249",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00251",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00253",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00254",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00255",
+      "status": "refined",
+      "issues": [
+        "text_solution does not explicitly state the final mathematical answer as required for sympy_explain"
+      ]
+    },
+    {
+      "id": "benchmark_00256",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00257",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00258",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00259",
+      "status": "refined",
+      "issues": [
+        "Problem statement contains contradictory constraints: 'distinct positive or negative integers' vs solution x=-7 which duplicates element -7.",
+        "Text solution step 6 admits the contradiction but is weak; better to remove the 'distinct' constraint from the problem to make it mathematically consistent."
+      ]
+    },
+    {
+      "id": "benchmark_00260",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction/narration ('However, in my calculation...') which violates the requirement for a confident student attempt."
+      ]
+    },
+    {
+      "id": "benchmark_00261",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00262",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction and meta-commentary ('However, if I made a small arithmetic slip...') which violates the requirement for a confident student attempt.",
+        "text_solution should present the incorrect path as the final answer without narrating the error."
+      ]
+    },
+    {
+      "id": "benchmark_00263",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00264",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00265",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00266",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses print() which violates harness rules",
+        "buggy_code error (XOR) is not a typical logic/math bug for sympy_fix tasks"
+      ]
+    },
+    {
+      "id": "benchmark_00267",
+      "status": "refined",
+      "issues": [
+        "text_solution does not explicitly state the final mathematical answer as required for sympy_explain"
+      ]
+    },
+    {
+      "id": "benchmark_00268",
+      "status": "refined",
+      "issues": [
+        "buggy_code syntax error: '2x' and '6x' are invalid Python/SymPy expressions (missing multiplication operator '*'). This causes a SyntaxError rather than a logical bug, which is not suitable for 'sympy_fix' tasks where the code should run but produce wrong results or fail logically."
+      ]
+    },
+    {
+      "id": "benchmark_00269",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00270",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00271",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00272",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00273",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "benchmark_00274",
+      "status": "refined",
+      "issues": [
+        "text_solution_missing_final_answer"
+      ]
+    }
+  ]
+}

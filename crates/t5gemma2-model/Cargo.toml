@@ -1,0 +1,27 @@
+[package]
+name = "t5gemma2-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optimized Rust/Candle implementation of Google T5Gemma 2 (multimodal encoder-decoder with merged attention)"
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+flash-attn = ["cuda", "dep:candle-flash-attn"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+
+[dependencies]
+anyhow.workspace = true
+candle-core.workspace = true
+candle-flash-attn = { workspace = true, optional = true }
+candle-nn.workspace = true
+half.workspace = true
+rand.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers = { workspace = true, optional = true }

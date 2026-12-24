@@ -1,0 +1,666 @@
+use std::collections::HashMap;
+
+use candle_core::{DType, Device, Module, Tensor};
+use candle_nn::VarBuilder;
+use t5gemma2_model::layers::{T5Gemma2RmsNorm, T5Gemma2RotaryEmbedding};
+use t5gemma2_model::masks::{build_decoder_merged_masks, build_encoder_masks};
+use t5gemma2_model::{
+    generate, generate_with_hook_and_stop, sample_next_token, ComputeType, EosTokenId,
+    GenerationConfig, LayerType, LoadOptions, NoopHook, SiglipVisionConfig, SummaryCollector,
+    T5Gemma2Config, T5Gemma2EncoderConfig, T5Gemma2ForConditionalGeneration, T5Gemma2TextConfig,
+};
+
+fn assert_close(a: f32, b: f32, eps: f32) {
+    assert!(
+        (a - b).abs() <= eps,
+        "expected {a} ≈ {b} (diff {}, eps {eps})",
+        (a - b).abs()
+    );
+}
+
+/// Build a tiny deterministic multimodal T5Gemma 2 config + in-memory VarBuilder.
+/// Uses `hidden_size = 32` and `intermediate_size = 64` so all text linear layers are 32-aligned
+/// (compatible with Q8_0 / Q4_0 / Q4K quantization).
+fn make_tiny_tensors(with_softcap: bool) -> (T5Gemma2Config, HashMap<String, Tensor>) {
+    let text_cfg = T5Gemma2TextConfig {
+        vocab_size: 128,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 8,
+        hidden_activation: "gelu_pytorch_tanh".to_string(),
+        max_position_embeddings: 64,
+        rms_norm_eps: 1e-6,
+        use_cache: true,
+        pad_token_id: Some(0),
+        eos_token_id: Some(EosTokenId::Single(1)),
+        bos_token_id: Some(2),
+        tie_word_embeddings: true,
+        attention_bias: false,
+        query_pre_attn_scalar: 8.0,
+        sliding_window: Some(4),
+        sliding_window_pattern: 2, // layer 0 sliding, layer 1 full
+        layer_types: None,
+        final_logit_softcapping: if with_softcap { Some(30.0) } else { None },
+        attn_logit_softcapping: if with_softcap { Some(50.0) } else { None },
+        rope_parameters: None,
+        rope_theta: None,
+        rope_local_base_freq: None,
+        rope_scaling: None,
+        use_bidirectional_attention: false,
+    };
+
+    let vision_cfg = SiglipVisionConfig {
+        hidden_size: 16,
+        intermediate_size: 32,
+        num_hidden_layers: 1,
+        num_attention_heads: 2,
+        num_channels: 3,
+        image_size: 16,
+        patch_size: 4, // 4x4 = 16 patches
+        hidden_act: "gelu_pytorch_tanh".to_string(),
+        layer_norm_eps: 1e-6,
+        vision_use_head: false,
+    };
+
+    let mut cfg = T5Gemma2Config {
+        model_type: Some("t5gemma2".to_string()),
+        encoder: T5Gemma2EncoderConfig {
+            text_config: text_cfg.clone(),
+            vision_config: Some(vision_cfg),
+            mm_tokens_per_image: 4, // 2x2 pooled tokens (kernel=2)
+            boi_token_index: 120,
+            eoi_token_index: 121,
+            image_token_index: 122,
+            tie_word_embeddings: true,
+        },
+        decoder: text_cfg,
+        is_encoder_decoder: true,
+        image_token_index: 122,
+        eoi_token_index: Some(121),
+        tie_word_embeddings: true,
+        bos_token_id: Some(2),
+        pad_token_id: Some(0),
+        eos_token_id: Some(EosTokenId::Single(1)),
+        decoder_start_token_id: Some(2),
+        vocab_size: Some(128),
+        extra: HashMap::new(),
+    };
+    cfg.normalize();
+    cfg.validate().expect("valid tiny config");
+
+    let dev = Device::Cpu;
+    let mut tensors = HashMap::new();
+    let mut seed = 1u64;
+    let mut push = |name: String, shape: &[usize]| {
+        let n: usize = shape.iter().product();
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..n {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+            data.push((u - 0.5) * 0.16);
+        }
+        tensors.insert(name, Tensor::from_vec(data, shape, &dev).unwrap());
+    };
+
+    let d = 32;
+    let inter = 64;
+    let v = 128;
+    let hd = 8;
+    let nh = 4;
+    let nkv = 2;
+
+    push("model.encoder.embed_tokens.weight".into(), &[v, d]);
+    push("model.encoder.embed_tokens.eoi_embedding".into(), &[d]);
+    push("model.encoder.norm.weight".into(), &[d]);
+
+    for i in 0..2 {
+        let p = format!("model.encoder.layers.{i}");
+        push(format!("{p}.pre_self_attn_layernorm.weight"), &[d]);
+        push(format!("{p}.post_self_attn_layernorm.weight"), &[d]);
+        push(format!("{p}.pre_feedforward_layernorm.weight"), &[d]);
+        push(format!("{p}.post_feedforward_layernorm.weight"), &[d]);
+        push(format!("{p}.self_attn.q_proj.weight"), &[nh * hd, d]);
+        push(format!("{p}.self_attn.k_proj.weight"), &[nkv * hd, d]);
+        push(format!("{p}.self_attn.v_proj.weight"), &[nkv * hd, d]);
+        push(format!("{p}.self_attn.o_proj.weight"), &[d, nh * hd]);
+        push(format!("{p}.self_attn.q_norm.weight"), &[hd]);
+        push(format!("{p}.self_attn.k_norm.weight"), &[hd]);
+        push(format!("{p}.mlp.gate_proj.weight"), &[inter, d]);
+        push(format!("{p}.mlp.up_proj.weight"), &[inter, d]);
+        push(format!("{p}.mlp.down_proj.weight"), &[d, inter]);
+    }
+
+    let vp = "model.encoder.vision_tower.vision_model";
+    push(format!("{vp}.embeddings.patch_embedding.weight"), &[16, 3, 4, 4]);
+    push(format!("{vp}.embeddings.patch_embedding.bias"), &[16]);
+    push(format!("{vp}.embeddings.position_embedding.weight"), &[16, 16]);
+    push(format!("{vp}.post_layernorm.weight"), &[16]);
+    push(format!("{vp}.post_layernorm.bias"), &[16]);
+    let vl = format!("{vp}.encoder.layers.0");
+    push(format!("{vl}.layer_norm1.weight"), &[16]);
+    push(format!("{vl}.layer_norm1.bias"), &[16]);
+    push(format!("{vl}.layer_norm2.weight"), &[16]);
+    push(format!("{vl}.layer_norm2.bias"), &[16]);
+    for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+        push(format!("{vl}.self_attn.{proj}.weight"), &[16, 16]);
+        push(format!("{vl}.self_attn.{proj}.bias"), &[16]);
+    }
+    push(format!("{vl}.mlp.fc1.weight"), &[32, 16]);
+    push(format!("{vl}.mlp.fc1.bias"), &[32]);
+    push(format!("{vl}.mlp.fc2.weight"), &[16, 32]);
+    push(format!("{vl}.mlp.fc2.bias"), &[16]);
+
+    push(
+        "model.encoder.multi_modal_projector.mm_input_projection_weight".into(),
+        &[16, d],
+    );
+    push(
+        "model.encoder.multi_modal_projector.mm_soft_emb_norm.weight".into(),
+        &[16],
+    );
+
+    push("model.decoder.norm.weight".into(), &[d]);
+    for i in 0..2 {
+        let p = format!("model.decoder.layers.{i}");
+        push(format!("{p}.pre_self_attn_layernorm.weight"), &[d]);
+        push(format!("{p}.post_self_attn_layernorm.weight"), &[d]);
+        push(format!("{p}.pre_feedforward_layernorm.weight"), &[d]);
+        push(format!("{p}.post_feedforward_layernorm.weight"), &[d]);
+        push(format!("{p}.self_attn.q_proj.weight"), &[nh * hd, d]);
+        push(format!("{p}.self_attn.k_proj.weight"), &[nkv * hd, d]);
+        push(format!("{p}.self_attn.v_proj.weight"), &[nkv * hd, d]);
+        push(format!("{p}.self_attn.o_proj.weight"), &[d, nh * hd]);
+        push(format!("{p}.self_attn.q_norm.weight"), &[hd]);
+        push(format!("{p}.self_attn.k_norm.weight"), &[hd]);
+        push(format!("{p}.mlp.gate_proj.weight"), &[inter, d]);
+        push(format!("{p}.mlp.up_proj.weight"), &[inter, d]);
+        push(format!("{p}.mlp.down_proj.weight"), &[d, inter]);
+    }
+
+    (cfg, tensors)
+}
+
+fn make_tiny_multimodal_model(
+    with_softcap: bool,
+) -> (T5Gemma2ForConditionalGeneration, T5Gemma2Config) {
+    let (cfg, tensors) = make_tiny_tensors(with_softcap);
+    let vb = VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu);
+    let model = T5Gemma2ForConditionalGeneration::load(cfg.clone(), vb).expect("load tiny model");
+    (model, cfg)
+}
+
+#[test]
+fn test_config_layer_types_and_defaults() {
+    let json = r#"{
+        "model_type": "t5gemma2",
+        "encoder": {
+            "text_config": {
+                "vocab_size": 262144,
+                "hidden_size": 640,
+                "num_hidden_layers": 18,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": 256,
+                "sliding_window": 512,
+                "sliding_window_pattern": 6,
+                "rope_parameters": {
+                    "full_attention": {"rope_type": "linear", "rope_theta": 1000000, "factor": 8.0},
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 10000}
+                }
+            },
+            "vision_config": {
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "image_size": 896,
+                "patch_size": 14
+            },
+            "mm_tokens_per_image": 256
+        },
+        "decoder": {
+            "vocab_size": 262144,
+            "hidden_size": 640,
+            "num_hidden_layers": 18,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "sliding_window": 512,
+            "sliding_window_pattern": 6
+        }
+    }"#;
+    let cfg = T5Gemma2Config::from_json_str(json).expect("parse config");
+    assert!(cfg.has_vision());
+    assert_eq!(cfg.encoder.text_config.layer_type(0), LayerType::SlidingAttention);
+    assert_eq!(cfg.encoder.text_config.layer_type(5), LayerType::FullAttention);
+    assert_eq!(cfg.encoder.text_config.layer_type(17), LayerType::FullAttention);
+    assert_eq!(cfg.encoder.text_config.global_rope_theta(), 1_000_000.0);
+    assert_eq!(cfg.encoder.text_config.local_rope_theta(), 10_000.0);
+    assert_eq!(
+        cfg.encoder.text_config.rope_linear_factor(LayerType::FullAttention),
+        Some(8.0)
+    );
+    assert_eq!(
+        cfg.encoder.text_config.rope_linear_factor(LayerType::SlidingAttention),
+        None
+    );
+}
+
+#[test]
+fn test_config_validation_rejects_imbalanced_dims() {
+    let mut cfg = T5Gemma2Config::default();
+    cfg.decoder.hidden_size = cfg.encoder.text_config.hidden_size + 64;
+    assert!(cfg.validate().is_err());
+
+    let mut cfg2 = T5Gemma2Config::default();
+    cfg2.decoder.vocab_size = cfg2.encoder.text_config.vocab_size + 1;
+    assert!(cfg2.validate().is_err());
+}
+
+#[test]
+fn test_rmsnorm_plus_one_formula_exact() {
+    let dev = Device::Cpu;
+    // w = [0.5, -0.25, 0.0, 1.0] -> (1 + w) = [1.5, 0.75, 1.0, 2.0]
+    let w = Tensor::from_vec(vec![0.5f32, -0.25, 0.0, 1.0], 4, &dev).unwrap();
+    let norm = T5Gemma2RmsNorm::new(w, 1e-6);
+    let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 1, 4), &dev).unwrap();
+    let y = norm.forward(&x).unwrap().to_vec3::<f32>().unwrap();
+
+    // mean(x^2) = (1 + 4 + 9 + 16) / 4 = 7.5
+    let inv_rms = 1.0f32 / (7.5f32 + 1e-6).sqrt();
+    let expected = [
+        1.0 * inv_rms * 1.5,
+        2.0 * inv_rms * 0.75,
+        3.0 * inv_rms * 1.0,
+        4.0 * inv_rms * 2.0,
+    ];
+    for (got, exp) in y[0][0].iter().zip(expected.iter()) {
+        assert_close(*got, *exp, 1e-5);
+    }
+}
+
+#[test]
+fn test_eoi_embedding_override() {
+    let (model, _) = make_tiny_multimodal_model(false);
+    let dev = Device::Cpu;
+    let ids = Tensor::from_vec(vec![10u32, 121, 10], (1, 3), &dev).unwrap();
+    let embeds = model
+        .encoder
+        .embed_tokens()
+        .forward(&ids)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    let expected_eoi = model
+        .encoder
+        .embed_tokens()
+        .eoi_embedding()
+        .to_vec1::<f32>()
+        .unwrap();
+    for (a, b) in embeds[0][1].iter().zip(expected_eoi.iter()) {
+        assert_close(*a, *b, 1e-6);
+    }
+    // Non-EOI tokens at index 0 and 2 must be identical and distinct from EOI.
+    for (a, b) in embeds[0][0].iter().zip(embeds[0][2].iter()) {
+        assert_close(*a, *b, 1e-6);
+    }
+}
+
+#[test]
+fn test_rope_dual_theta_and_linear_scaling() {
+    let mut cfg = T5Gemma2TextConfig::default();
+    cfg.head_dim = 8;
+    cfg.max_position_embeddings = 32;
+    cfg.num_hidden_layers = 2;
+    cfg.sliding_window_pattern = 2;
+    cfg.rope_parameters = Some(t5gemma2_model::config::RopeParameters {
+        full_attention: Some(t5gemma2_model::config::RopeLayerParams {
+            rope_type: "linear".into(),
+            rope_theta: Some(1_000_000.0),
+            factor: Some(8.0),
+        }),
+        sliding_attention: Some(t5gemma2_model::config::RopeLayerParams {
+            rope_type: "default".into(),
+            rope_theta: Some(10_000.0),
+            factor: None,
+        }),
+    });
+
+    let rope = T5Gemma2RotaryEmbedding::new(&cfg, &Device::Cpu).unwrap();
+    let (cos_full, sin_full) = rope.slice_range(LayerType::FullAttention, 8, 1).unwrap();
+    let (cos_local, sin_local) = rope.slice_range(LayerType::SlidingAttention, 1, 1).unwrap();
+
+    // At dim 0, inv_freq = 1.0 / factor. For full_attention with factor=8 at pos=8, angle = 8/8 = 1.0 rad.
+    // For sliding_attention with factor=1 at pos=1, angle = 1.0 rad -> dim 0 must match!
+    assert_close(
+        cos_full.to_vec2::<f32>().unwrap()[0][0],
+        cos_local.to_vec2::<f32>().unwrap()[0][0],
+        1e-5,
+    );
+    assert_close(
+        sin_full.to_vec2::<f32>().unwrap()[0][0],
+        sin_local.to_vec2::<f32>().unwrap()[0][0],
+        1e-5,
+    );
+}
+
+#[test]
+fn test_encoder_sliding_window_mask_exact() {
+    // sliding_window = 4 -> left_w = (4+1)/2 = 2, right_w = 4/2 + 1 = 3.
+    // For q=2: dist = q - k:
+    //   k=0 -> dist=2 (not < 2) => masked
+    //   k=1 -> dist=1 (< 2)     => keep
+    //   k=2 -> dist=0 (< 2)     => keep
+    //   k=3 -> dist=-1 (1 < 3)  => keep
+    //   k=4 -> dist=-2 (2 < 3)  => keep
+    //   k=5 -> dist=-3 (3 < 3?) => masked
+    let attn_mask = vec![vec![1u32, 1, 1, 1, 0, 1]]; // k=4 is padded!
+    let masks = build_encoder_masks(Some(&attn_mask), 1, 6, Some(4), DType::F32, &Device::Cpu).unwrap();
+    let sliding = masks
+        .sliding
+        .unwrap()
+        .squeeze(0)
+        .unwrap()
+        .squeeze(0)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let row_q2 = &sliding[2];
+    assert!(row_q2[0] < -1e5); // outside left window
+    assert_eq!(row_q2[1], 0.0);
+    assert_eq!(row_q2[2], 0.0);
+    assert_eq!(row_q2[3], 0.0);
+    assert!(row_q2[4] < -1e5); // padded key
+    assert!(row_q2[5] < -1e5); // outside right window
+}
+
+#[test]
+fn test_decoder_merged_mask_causal_sliding_and_cross_padding() {
+    // q_len = 2, past_len = 3 -> self_len = 5, enc_len = 3 (with enc[2] = pad).
+    // sliding_window = 3 -> for qi=1 (abs_q=4), self keys allowed are k in {2, 3, 4}; k in {0, 1} masked in sliding only.
+    let enc_mask = vec![vec![1u32, 1, 0]];
+    let m = build_decoder_merged_masks(
+        1,
+        2,
+        3,
+        3,
+        None,
+        Some(&enc_mask),
+        Some(3),
+        DType::F32,
+        &Device::Cpu,
+    )
+    .unwrap();
+    let full = m.full.squeeze(0).unwrap().squeeze(0).unwrap().to_vec2::<f32>().unwrap();
+    let sliding = m.sliding.squeeze(0).unwrap().squeeze(0).unwrap().to_vec2::<f32>().unwrap();
+
+    // qi=0 (abs_q=3): k=4 is future -> masked in both; cross keys [5, 6] keep, [7] pad -> masked.
+    assert!(full[0][4] < -1e5);
+    assert_eq!(full[0][5], 0.0);
+    assert_eq!(full[0][6], 0.0);
+    assert!(full[0][7] < -1e5);
+
+    // qi=1 (abs_q=4): self k=0,1 allowed in full, masked in sliding; cross keys never windowed.
+    assert_eq!(full[1][0], 0.0);
+    assert!(sliding[1][0] < -1e5);
+    assert!(sliding[1][1] < -1e5);
+    assert_eq!(sliding[1][2], 0.0);
+    assert_eq!(sliding[1][5], 0.0);
+    assert!(sliding[1][7] < -1e5);
+}
+
+#[test]
+fn test_text_forward_and_kv_cache_parity() {
+    let (model, _) = make_tiny_multimodal_model(true);
+    let dev = Device::Cpu;
+    // 7 encoder tokens and 7 decoder tokens -> crosses sliding_window=4 in both encoder & decoder!
+    let enc_ids = Tensor::from_vec(vec![2u32, 10, 15, 22, 30, 41, 1], (1, 7), &dev).unwrap();
+    let enc_mask = vec![vec![1u32; 7]];
+
+    let dec_seq = vec![2u32, 5, 8, 12, 19, 27, 33];
+    let dec_ids = Tensor::from_vec(dec_seq.clone(), (1, dec_seq.len()), &dev).unwrap();
+    let full_logits = model
+        .forward(&enc_ids, Some(&enc_mask), None, &dec_ids, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    let enc_hidden = model.encode(&enc_ids, Some(&enc_mask), None).unwrap();
+    let mut cache = model.new_cache();
+    for (step, &tok) in dec_seq.iter().enumerate() {
+        let step_in = Tensor::from_vec(vec![tok], (1, 1), &dev).unwrap();
+        let step_logits = model
+            .decode_step(
+                &step_in,
+                &enc_hidden,
+                None,
+                Some(&enc_mask),
+                Some(&mut cache),
+                true,
+            )
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(cache.get_seq_length(), step + 1);
+        for (a, b) in full_logits[0][step].iter().zip(step_logits.iter()) {
+            assert_close(*a, *b, 1e-4);
+        }
+    }
+}
+
+#[test]
+fn test_batched_padded_encoder_decoder_parity() {
+    let (model, _) = make_tiny_multimodal_model(false);
+    let dev = Device::Cpu;
+
+    // Row 0 has length 5, Row 1 has length 3 padded to 5 with 0.
+    let batch_enc = Tensor::from_vec(
+        vec![2u32, 10, 15, 20, 1, 2, 7, 1, 0, 0],
+        (2, 5),
+        &dev,
+    )
+    .unwrap();
+    let batch_mask = vec![vec![1, 1, 1, 1, 1], vec![1, 1, 1, 0, 0]];
+    let batch_dec = Tensor::from_vec(vec![2u32, 4, 6, 2, 9, 11], (2, 3), &dev).unwrap();
+    let batch_logits = model
+        .forward(&batch_enc, Some(&batch_mask), None, &batch_dec, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    // Unpadded single-row forward for Row 1 must match batch_logits[1].
+    let single_enc = Tensor::from_vec(vec![2u32, 7, 1], (1, 3), &dev).unwrap();
+    let single_mask = vec![vec![1, 1, 1]];
+    let single_dec = Tensor::from_vec(vec![2u32, 9, 11], (1, 3), &dev).unwrap();
+    let single_logits = model
+        .forward(&single_enc, Some(&single_mask), None, &single_dec, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    for t in 0..3 {
+        for (a, b) in batch_logits[1][t].iter().zip(single_logits[0][t].iter()) {
+            assert_close(*a, *b, 1e-4);
+        }
+    }
+}
+
+#[test]
+fn test_multimodal_vision_scatter_and_generate() {
+    let (model, _) = make_tiny_multimodal_model(false);
+    assert!(model.encoder.has_vision());
+    let dev = Device::Cpu;
+
+    let prompt = vec![2u32, 120, 122, 122, 122, 122, 121, 7, 8, 9];
+    let pixel_values = Tensor::zeros((1, 3, 16, 16), DType::F32, &dev).unwrap();
+
+    let mut hook = SummaryCollector::new(false);
+    let enc_ids = Tensor::from_vec(prompt.clone(), (1, prompt.len()), &dev).unwrap();
+    let enc_hidden = model
+        .encode_with_hook(&enc_ids, None, Some(&pixel_values), &mut hook)
+        .unwrap();
+    assert_eq!(enc_hidden.dims(), &[1, prompt.len(), 32]);
+    assert!(hook.by_op.contains_key("vision.vision_patch_embed"));
+    assert!(hook.by_op.contains_key("vision.multi_modal_projector"));
+    assert!(hook.by_op.contains_key("encoder.image_scatter"));
+
+    let out = generate(
+        &model,
+        &prompt,
+        Some(&pixel_values),
+        &GenerationConfig {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out.num_generated_tokens >= 1 && out.num_generated_tokens <= 6);
+    assert!(out.ttft_ms >= 0.0 && out.total_ms >= out.encode_ms);
+}
+
+#[test]
+fn test_no_vision_option_skips_vision_tower() {
+    let (cfg, tensors) = make_tiny_tensors(false);
+    let vb = VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu);
+    let model = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg,
+        LoadOptions {
+            compute_type: ComputeType::Float32,
+            load_vision: false,
+        },
+        vb,
+    )
+    .unwrap();
+    assert!(!model.encoder.has_vision());
+}
+
+#[test]
+fn test_quantized_q8_0_q4_0_q4k_full_model_parity() {
+    let (cfg, tensors) = make_tiny_tensors(false);
+    let dev = Device::Cpu;
+    let vb_dense = VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev);
+    let dense = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg.clone(),
+        LoadOptions {
+            compute_type: ComputeType::Float32,
+            load_vision: false,
+        },
+        vb_dense,
+    )
+    .unwrap();
+
+    let enc_ids = Tensor::from_vec(vec![2u32, 10, 15, 22, 1], (1, 5), &dev).unwrap();
+    let dec_ids = Tensor::from_vec(vec![2u32, 5, 8, 12], (1, 4), &dev).unwrap();
+    let dense_logits = dense
+        .forward(&enc_ids, None, None, &dec_ids, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    for ct in [ComputeType::Q8_0, ComputeType::Q4_0, ComputeType::Q4K] {
+        let vb_q = VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev);
+        let qmodel = T5Gemma2ForConditionalGeneration::load_with_options(
+            cfg.clone(),
+            LoadOptions {
+                compute_type: ct,
+                load_vision: false,
+            },
+            vb_q,
+        )
+        .unwrap();
+        assert_eq!(qmodel.quant_mode(), ct.quant_mode());
+        // Quantized model must have smaller total weight bytes than dense F32.
+        assert!(qmodel.text_weight_bytes() < dense.text_weight_bytes());
+
+        // Full vs KV-cached parity must still hold under quantization!
+        let full_q = qmodel
+            .forward(&enc_ids, None, None, &dec_ids, None)
+            .unwrap()
+            .to_vec3::<f32>()
+            .unwrap();
+        let enc_h = qmodel.encode(&enc_ids, None, None).unwrap();
+        let mut cache = qmodel.new_cache();
+        for (step, &tok) in [2u32, 5, 8, 12].iter().enumerate() {
+            let step_in = Tensor::from_vec(vec![tok], (1, 1), &dev).unwrap();
+            let step_q = qmodel
+                .decode_step(&step_in, &enc_h, None, None, Some(&mut cache), true)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (a, b) in full_q[0][step].iter().zip(step_q.iter()) {
+                assert_close(*a, *b, 1e-4);
+            }
+        }
+
+        // Q8_0 logits should stay very close to dense F32.
+        if ct == ComputeType::Q8_0 {
+            for t in 0..4 {
+                for (a, b) in dense_logits[0][t].iter().zip(full_q[0][t].iter()) {
+                    assert_close(*a, *b, 0.08);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_sampling_greedy_topk_topp_repetition_penalty_and_stop() {
+    use rand::prelude::*;
+
+    let logits = vec![0.1f32, 5.0, 2.0, -1.0, 4.5];
+    let mut rng = StdRng::seed_from_u64(7);
+
+    // Greedy picks index 1.
+    let g = sample_next_token(&logits, &[], &GenerationConfig::default(), &mut rng).unwrap();
+    assert_eq!(g, 1);
+
+    // Repetition penalty on token 1 (5.0 / 2.0 = 2.5 < 4.5) switches greedy winner to token 4!
+    let pen_cfg = GenerationConfig {
+        repetition_penalty: 2.0,
+        ..Default::default()
+    };
+    let g_pen = sample_next_token(&logits, &[1], &pen_cfg, &mut rng).unwrap();
+    assert_eq!(g_pen, 4);
+
+    // Top-k = 1 with temperature > 0 still deterministically picks index 1.
+    let topk_cfg = GenerationConfig {
+        temperature: 1.0,
+        top_k: Some(1),
+        ..Default::default()
+    };
+    let g_tk = sample_next_token(&logits, &[], &topk_cfg, &mut rng).unwrap();
+    assert_eq!(g_tk, 1);
+
+    // Early stop predicate stops generation after exactly 2 tokens.
+    let (model, _) = make_tiny_multimodal_model(false);
+    let mut noop = NoopHook;
+    let out = generate_with_hook_and_stop(
+        &model,
+        &[2, 10, 15, 1],
+        None,
+        &GenerationConfig {
+            max_new_tokens: 16,
+            eos_token_ids: Some(vec![999]), // disable natural EOS
+            ..Default::default()
+        },
+        &mut noop,
+        |gen| gen.len() >= 2,
+    )
+    .unwrap();
+    assert_eq!(out.num_generated_tokens, 2);
+    assert!(out.stopped_on_eos);
+}

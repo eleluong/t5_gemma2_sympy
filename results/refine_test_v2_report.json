@@ -1,0 +1,83 @@
+{
+  "input": "data/test_10_v2.jsonl",
+  "output": "data/test_10_v2_refined.jsonl",
+  "total_in": 10,
+  "total_out": 7,
+  "counts": {
+    "refined": 5,
+    "dropped": 3,
+    "kept": 2
+  },
+  "elapsed_s": 11.38,
+  "logs": [
+    {
+      "id": "test_00000",
+      "status": "refined",
+      "issues": [
+        "sympy_code does not print or return the result, making it unsuitable for automated evaluation in 'expr_eq' mode without explicit output."
+      ]
+    },
+    {
+      "id": "test_00001",
+      "status": "refined",
+      "issues": [
+        "text_solution contains incorrect terminology: 'tích phân từng phần' (integration by parts) is used for a simple polynomial integral which only requires the power rule/linearity.",
+        "text_solution final answer omits the constant of integration +C, although it mentions adding it in step 3. The final line should include C or be consistent with the indefinite integral definition."
+      ]
+    },
+    {
+      "id": "test_00002",
+      "status": "dropped_api_fallback",
+      "reason": "meta_leak:proposed solution"
+    },
+    {
+      "id": "test_00003",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00004",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "sympy_code does not use SymPy to solve the problem; it uses a hardcoded Python dictionary and loop, violating the 'no dead/unused SymPy equations followed by hardcoded Python loops/arithmetic' rule for sympy_solve."
+      ],
+      "mech_reason": "solve_fail:mismatch: got=-2*a*b - 2*a*c - 2*b*c + 3 exp=5"
+    },
+    {
+      "id": "test_00005",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction 'Chờ đã' which violates quality guidelines for student attempts or clean solutions.",
+        "sympy_code contains comments explaining the steps, which should be removed for conciseness and cleanliness in sympy_solve tasks."
+      ]
+    },
+    {
+      "id": "test_00006",
+      "status": "dropped_by_reviewer",
+      "issues": [
+        "category_mismatch: Problem is calculus (definite integral), but category is number_theory"
+      ]
+    },
+    {
+      "id": "test_00007",
+      "status": "refined",
+      "issues": [
+        "buggy_code_has_comments",
+        "text_solution_leaks_bug"
+      ]
+    },
+    {
+      "id": "test_00008",
+      "status": "refined",
+      "issues": [
+        "sympy_code does not print or return the result, making it unsuitable for automated evaluation in 'sympy_explain' tasks where the code execution output is often compared or used to verify the text.",
+        "text_solution is good but could be slightly more precise in notation."
+      ]
+    },
+    {
+      "id": "test_00009",
+      "status": "kept",
+      "issues": []
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Python / uv
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Datasets (ignore full data, keep small samples)
+data/*
+!data/samples/
+!data/*sample*
+!data/test_10_*
+!data/test_20_*
+!data/sympy_tasks.jsonl
+
+# Model checkpoints & large model weights
+checkpoints/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Experiment tracking & logs
+wandb/
+runs/
+*.log
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

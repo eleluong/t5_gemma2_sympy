@@ -1,0 +1,129 @@
+{
+  "input": "data/test_20_raw.jsonl",
+  "output": "data/test_20_refined.jsonl",
+  "total_in": 20,
+  "total_out": 20,
+  "counts": {
+    "kept": 14,
+    "refined": 6
+  },
+  "elapsed_s": 12.84,
+  "logs": [
+    {
+      "id": "test_00000",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00001",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00002",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00003",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation"
+      ]
+    },
+    {
+      "id": "test_00004",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00005",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation in sympy_fix task",
+        "problem is too easy for 'hard' difficulty"
+      ]
+    },
+    {
+      "id": "test_00006",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks the bug explanation instead of solving the math problem",
+        "problem statement is trivially simple for a 'fix' task but acceptable; however, text_solution must be a mathematical solution, not a code review"
+      ]
+    },
+    {
+      "id": "test_00007",
+      "status": "refined",
+      "issues": [
+        "math_error_in_text_solution"
+      ]
+    },
+    {
+      "id": "test_00008",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00009",
+      "status": "refined",
+      "issues": [
+        "buggy_code contains syntax error (2x) which prevents execution, making it unsuitable for sympy_fix tasks where the code should run but produce a wrong result or be logically flawed. A better 'bug' is using incorrect series order or missing terms.",
+        "text_solution describes a syntax fix rather than a mathematical/logic bug fix typical for this task type."
+      ]
+    },
+    {
+      "id": "test_00011",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00012",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00013",
+      "status": "refined",
+      "issues": [
+        "text_solution_leaks_correction_logic",
+        "sympy_code_logic_flaw"
+      ]
+    },
+    {
+      "id": "test_00014",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00015",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00016",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00017",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00018",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00018",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00019",
+      "status": "kept",
+      "issues": []
+    }
+  ]
+}

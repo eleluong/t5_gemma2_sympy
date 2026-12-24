@@ -1,0 +1,23 @@
+{
+  "model_dir": "/Users/tinhluong/.cache/huggingface/hub/models--google--t5gemma-2-270m-270m/snapshots/7c38f16641f455ef0685b18431faf1b17722d5a1",
+  "device": "Metal(MetalDevice(DeviceId(1)))",
+  "dtype": "BF16",
+  "quant_mode": "None",
+  "vision_loaded": false,
+  "text_weight_mb": 702.5,
+  "gpu_weight_mb": 702.5,
+  "load_ms": 2021.709542,
+  "num_tasks": 55,
+  "few_shot": 5,
+  "max_new_tokens": 96,
+  "total_input_tokens": 26274,
+  "total_output_tokens": 2056,
+  "mean_encode_ms": 13.362999272727277,
+  "mean_ttft_ms": 199.01512210909095,
+  "mean_decode_ms": 1510.4986062363637,
+  "mean_total_ms": 1523.8616055090906,
+  "p50_total_ms": 1437.446625,
+  "p95_total_ms": 2081.197792,
+  "mean_decode_tok_per_sec": 24.635319333267585,
+  "aggregate_decode_tok_per_sec": 24.747999122594788
+}

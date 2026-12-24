@@ -1,0 +1,1240 @@
+{
+  "input": "data/val_raw.jsonl",
+  "output": "data/val_multitask_en_vi.jsonl",
+  "total_in": 220,
+  "total_out": 213,
+  "counts": {
+    "refined": 38,
+    "kept": 175,
+    "dropped": 7
+  },
+  "elapsed_s": 31.79,
+  "logs": [
+    {
+      "id": "val_00000",
+      "status": "refined",
+      "issues": [
+        "text_solution contains irrelevant preamble about a different problem ($1/(x^2+7x+8)$) and self-correction ('However... let us consider'), which is confusing and not a direct solution to the implied problem.",
+        "problem field is missing in the input JSON, but required for 'sympy_translate' task definition. The text_solution implies the problem is $\\int \\frac{1}{x+5} dx$.",
+        "text_solution should directly solve the specific integral without meta-commentary about changing the problem."
+      ]
+    },
+    {
+      "id": "val_00002",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00003",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00004",
+      "status": "refined",
+      "issues": [
+        "math_error_in_text_solution",
+        "sympy_code_logic_mismatch"
+      ]
+    },
+    {
+      "id": "val_00005",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00007",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00008",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 4 column 238 (char 275)"
+    },
+    {
+      "id": "val_00009",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00010",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00012",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00015",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00016",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00017",
+      "status": "refined",
+      "issues": [
+        "buggy_code is not actually buggy (it computes the correct limit)",
+        "sympy_code does not fix a bug, it just assigns result"
+      ]
+    },
+    {
+      "id": "val_00018",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00019",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00020",
+      "status": "refined",
+      "issues": [
+        "text_solution self-corrects/narrates error ('nhận thấy có thể đã nhầm lẫn', 'Giả sử tôi tính nhầm') instead of presenting a confident flawed student attempt.",
+        "text_solution is too long and confusing due to the meta-commentary."
+      ]
+    },
+    {
+      "id": "val_00021",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00022",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00024",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00026",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00027",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00028",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00029",
+      "status": "refined",
+      "issues": [
+        "text_solution_missing_constant_of_integration",
+        "text_solution_incomplete_final_statement"
+      ]
+    },
+    {
+      "id": "val_00030",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00031",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00032",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00033",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00034",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 5 column 29 (char 560)"
+    },
+    {
+      "id": "val_00035",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00036",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00037",
+      "status": "refined",
+      "issues": [
+        "text_solution_cubic_coefficient_error"
+      ]
+    },
+    {
+      "id": "val_00038",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary ('Để tăng độ phức tạp...', 'Giả sử yêu cầu là...') which is inappropriate for a final solution.",
+        "text_solution discusses multiple hypothetical problems before settling on the actual one, making it confusing and not a direct derivation of the answer."
+      ]
+    },
+    {
+      "id": "val_00039",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00040",
+      "status": "refined",
+      "issues": [
+        "text_solution_missing_final_answer"
+      ]
+    },
+    {
+      "id": "val_00041",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary and self-correction ('Tôi đã quên...', 'Đây là lỗi logic...') which violates the requirement for a confident student attempt.",
+        "sympy_code checks if the student's *intermediate* Delta expression equals the correct one, but `is_valid: false` implies the final answer is wrong. The verification should ideally check the final conclusion or the correctness of the derived condition against the true solution. However, keeping the current logic (checking if student's math matches truth) is acceptable IF the text solution doesn't admit it's wrong. But the bigger issue is the text quality."
+      ]
+    },
+    {
+      "id": "val_00042",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'expand' instead of 'sp.expand', which causes a NameError rather than a logical algebraic bug. For sympy_fix tasks, the buggy code should typically run but produce an incorrect result or fail due to logic/syntax that mimics a student error, not just a missing namespace prefix if it crashes immediately without producing wrong output (though crashing is technically 'broken', usually we want subtle bugs). However, strictly speaking, `expand` is not defined in the namespace if only `import sympy as sp` is done. A better bug would be using `simplify` incorrectly or forgetting to expand, or a sign error in manual expansion if the code was doing manual steps. But since the task is `sympy_fix`, the code must be valid Python syntax-wise? No, it must be *broken*. If it raises NameError, it's broken. But often these datasets prefer logical errors. Let's look at the criteria: \"buggy_code ... must actually be broken/wrong\". A NameError is broken. However, standard practice for these datasets is often to have the code run and give a wrong answer, or have a subtle mistake. Using `expand` without `sp.` is a common beginner mistake. I will keep this but ensure the fix is correct. Wait, looking at the provided `sympy_code`, it fixes it to `sp.expand`. This is a valid fix. \n\nLet's re-evaluate criterion 4: \"problem must NOT hint at the coding bug.\" The problem asks to simplify. It doesn't mention code. Good.\n\"buggy_code must NOT have # comments explaining the bug\". It has none. Good.\n\"must actually be broken/wrong\". Yes, `NameError`.\n\nIs there a better bug? Maybe `result = expr` (not expanded)? Or `result = sp.simplify(expr)` which might return the same form or factored form depending on version, but `expand` is the specific operation requested. \n\nActually, the current setup is acceptable for a basic `sympy_fix` task where the error is a namespace issue. \n\nHowever, let's check the `text_solution`. It is correct. \n\nOne minor point: In `sympy_fix`, the `sympy_code` should solve the problem. The provided `sympy_code` does exactly that. \n\nI will mark it as **keep** because it meets all strict criteria:\n1. Category match: Algebra manipulation (expanding polynomials) - Yes.\n2. Language: Vietnamese is natural and accurate. - Yes.\n3. Task type `sympy_fix`: Problem doesn't hint at bug. Buggy code is broken (NameError). Sympy code is clean and solves it. Expected repr matches. - Yes."
+      ]
+    },
+    {
+      "id": "val_00044",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00045",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00046",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00047",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00049",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00050",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00051",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00052",
+      "status": "refined",
+      "issues": [
+        "terminology_error: 'tích phân từng phần' (integration by parts) is incorrectly used for simple term-wise integration of a polynomial/rational function. It should be 'tính chất tuyến tính của tích phân' or simply 'tích phân từng số hạng'.",
+        "text_solution_quality: The explanation contains a significant mathematical terminology error that misleads the student."
+      ]
+    },
+    {
+      "id": "val_00053",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00054",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00055",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00056",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00057",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00059",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00061",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00062",
+      "status": "refined",
+      "issues": [
+        "sympy_code uses default symbols C1, C2 which may not match expected_repr if dsolve returns different constants or structure, but more importantly, the `expected_repr` assumes specific constant names. However, the main issue is that `dsolve` output format can vary slightly (e.g., order of terms). A robust check is better. But looking at the prompt rules for `sympy_translate`, the code must solve it. The provided code is valid SymPy code. \n\nWait, let's look closer at `expected_repr`. It is a string representation. The evaluation mode is `expr_eq`. This usually means comparing the symbolic expression in `result` with the parsed `expected_repr`. \n\nThe potential issue is that `sp.dsolve` might return `C1*exp((-1 - sqrt(7))*x) + C2*exp((-1 + sqrt(7))*x)` (swapped constants/roots) depending on internal sorting. If the roots are sorted by value, `-1-sqrt(7)` comes before `-1+sqrt(7)`. The `expected_repr` has `(-1 + sqrt(7))` first. This mismatch could cause failure.\n\nAlso, the task is `sympy_translate`. Usually this implies translating a math problem into code. The `text_solution` is fine. The `sympy_code` is fine. The `expected_repr` is risky due to term ordering.\n\nHowever, often `expr_eq` handles commutative addition correctly. Let's assume standard simplification. \n\nOne minor thing: In Vietnamese math education, `Delta'` is used for $b^2-ac$ when $b=2b'$. Here $b=2$, so $b'=1$. $\\Delta' = 1^2 - 1(-6) = 7$. Correct.\n\nLet's check if there are any other issues. The category is `ode`. Correct. Language `vi`. Correct.\n\nIs the `sympy_code` clean? Yes. Does it define `result`? Yes.\n\nI will keep it unless I see a definite error. Actually, `dsolve` often returns `Eq(y(x), ... )`. `sol.rhs` extracts the RHS. That is correct.\n\nLet's double check the `expected_repr` vs likely output. \nRoots: $r_1 = -1+\\sqrt{7} \\approx 1.64$, $r_2 = -1-\\sqrt{7} \\approx -3.64$.\nSymPy might order them by complexity or value. \nIf the evaluator compares expressions structurally after simplification, order doesn't matter. If it compares strings, it does. `eval_mode: expr_eq` suggests structural comparison. So it should be safe.\n\nHowever, sometimes `dsolve` introduces arbitrary constants like `C1` and `C2`. The `expected_repr` uses `C1` and `C2`. This matches.\n\nI will mark as **keep** because the sample is technically correct and follows the guidelines. The text solution is accurate, the code is functional, and the category matches."
+      ]
+    },
+    {
+      "id": "val_00066",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00067",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00069",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00070",
+      "status": "refined",
+      "issues": [
+        "math_error_in_text_solution",
+        "math_error_in_expected_repr"
+      ]
+    },
+    {
+      "id": "val_00071",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00072",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00074",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00075",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00076",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00078",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00079",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00081",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00083",
+      "status": "kept_api_fallback",
+      "error": "Expecting property name enclosed in double quotes: line 11 column 808 (char 2570)"
+    },
+    {
+      "id": "val_00084",
+      "status": "refined",
+      "issues": [
+        "category_mismatch: simple integer multiplication is not number_theory"
+      ]
+    },
+    {
+      "id": "val_00085",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00086",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00087",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00088",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00089",
+      "status": "refined",
+      "issues": [
+        "text_solution is correct but is_valid is false",
+        "sympy_code student_answer does not match text_solution"
+      ]
+    },
+    {
+      "id": "val_00090",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00091",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses undefined function 'diff' instead of 'sp.diff', which causes a NameError rather than a logical math bug. For sympy_fix tasks, the buggy code should typically run but produce an incorrect result or fail due to a subtle logic error (e.g., wrong power rule application), not just a missing import/namespace prefix if that makes it trivially unfixable by simple namespace correction in a way that doesn't test understanding."
+      ]
+    },
+    {
+      "id": "val_00093",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00094",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00095",
+      "status": "refined",
+      "issues": [
+        "sympy_code contains unused variables (char_poly, eigenvals)",
+        "text_solution has minor formatting issues with LaTeX delimiters"
+      ]
+    },
+    {
+      "id": "val_00096",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00097",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00098",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "val_00099",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "buggy_code uses undefined function 'simplify' instead of 'sp.simplify', which causes a NameError rather than a logical algebraic bug. For sympy_fix tasks, the buggy code should typically run but produce an incorrect result or fail to simplify correctly due to logic errors, not just syntax/import errors."
+      ],
+      "mech_reason": "buggy_code_passed"
+    },
+    {
+      "id": "val_00100",
+      "status": "refined",
+      "issues": [
+        "buggy_code_missing_import"
+      ]
+    },
+    {
+      "id": "val_00101",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00102",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "val_00103",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary ('Since the problem asks for... let's assume') which is unnatural for a student solution.",
+        "text_solution does not clearly state the final answer as a set or specific value without hedging, making it slightly ambiguous for verification against 'is_valid: true' if the checker expects a single clean derivation."
+      ]
+    },
+    {
+      "id": "val_00104",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00105",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00106",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00107",
+      "status": "refined",
+      "issues": [
+        "text_solution is vague and does not state the exact final mathematical answer as required for sympy_explain.",
+        "sympy_code does not assign the result to the variable 'result' which is expected by the evaluation harness."
+      ]
+    },
+    {
+      "id": "val_00108",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00109",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00110",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00111",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00112",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00114",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution is mathematically correct but labeled as invalid (is_valid=false)",
+        "sympy_code evaluates to True because the student solution is actually correct, contradicting expected_repr=False"
+      ],
+      "mech_reason": "mech_verify_fail:mismatch: got=True exp=False"
+    },
+    {
+      "id": "val_00115",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00117",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00118",
+      "status": "refined",
+      "issues": [
+        "text_solution_leaks_correction",
+        "sympy_code_logic_flaw"
+      ]
+    },
+    {
+      "id": "val_00120",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00121",
+      "status": "refined",
+      "issues": [
+        "text_solution does not explicitly state the final mathematical answer as required for sympy_explain",
+        "expected_repr uses log(x) instead of log(Abs(x)) or similar, but SymPy's integrate often returns log(x) for indefinite integrals assuming complex domain or specific simplifications; however, the text mentions ln|x|. The main issue is the missing explicit final answer in the text."
+      ]
+    },
+    {
+      "id": "val_00123",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00124",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "buggy_code uses undefined function 'factor' instead of 'sp.factor', which causes a NameError rather than a logical bug suitable for 'sympy_fix' tasks. A better buggy code would use an incorrect method or logic that runs but produces wrong output, or simply miss the import if that was the intent, but usually 'sympy_fix' implies fixing a subtle error in valid syntax or logic. However, `factor(poly)` is a NameError. Let's make it a logical error or a common mistake like using `expand` instead of `factor`, or forgetting to assign result correctly. Actually, the prompt says 'buggy_code must NOT have # comments explaining the bug, and must actually be broken/wrong'. `factor(poly)` is broken (NameError). But often these datasets prefer runtime errors or wrong answers. Let's change it to a common mistake: using `sp.expand` instead of `sp.factor`, which returns the original polynomial, thus failing the factorization task."
+      ],
+      "mech_reason": "buggy_code_passed"
+    },
+    {
+      "id": "val_00126",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00127",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00129",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00130",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00131",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00132",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00133",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00135",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00136",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00137",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00138",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00139",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00140",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00142",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00143",
+      "status": "refined",
+      "issues": [
+        "buggy_code_invalid_syntax"
+      ]
+    },
+    {
+      "id": "val_00144",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00145",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00146",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00147",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00149",
+      "status": "refined",
+      "issues": [
+        "buggy_code_missing_import",
+        "sympy_code_redundant"
+      ]
+    },
+    {
+      "id": "val_00150",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00151",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00152",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00153",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00154",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00155",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00156",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00158",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00159",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00160",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00162",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00164",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00165",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00166",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00167",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00168",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00169",
+      "status": "refined",
+      "issues": [
+        "buggy_code_syntax_error"
+      ]
+    },
+    {
+      "id": "val_00170",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00171",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00172",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00174",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00176",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00177",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00178",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution is mathematically correct but task requires an invalid solution (is_valid=false)",
+        "expected_repr mismatch: text gives t=3/5 which is correct, so sympy_code returns True, but expected_repr is False"
+      ],
+      "mech_reason": "mech_verify_fail:mismatch: got=True exp=False"
+    },
+    {
+      "id": "val_00179",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00180",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00181",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00182",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00183",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00184",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00185",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00186",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00187",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00190",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00192",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00193",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00194",
+      "status": "refined",
+      "issues": [
+        "problem_statement_inconsistency: The problem asks for an integer result, but the mathematical answer is a fraction (65/16).",
+        "text_solution_contradiction: The text solution correctly derives 65/16 but ignores the 'integer' constraint in the prompt."
+      ]
+    },
+    {
+      "id": "val_00195",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00196",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00197",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00198",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00199",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00200",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00201",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00202",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "buggy_code_syntax_error"
+      ],
+      "mech_reason": "buggy_code_passed"
+    },
+    {
+      "id": "val_00203",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00204",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction/contradiction: states roots are 3 and 5 (sum=8) but concludes sum is 7.",
+        "text_solution should be a consistent, confident student error without narrating the mistake."
+      ]
+    },
+    {
+      "id": "val_00205",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00206",
+      "status": "refined",
+      "issues": [
+        "math_error_in_text_solution_minor_sign",
+        "sympy_code_logic_mismatch_with_text"
+      ]
+    },
+    {
+      "id": "val_00207",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00208",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00209",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00210",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00211",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00212",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 4 column 1277 (char 1314)"
+    },
+    {
+      "id": "val_00213",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00214",
+      "status": "refined",
+      "issues": [
+        "buggy_code has syntax error (assignment in expression) instead of a logical bug suitable for 'fix' task"
+      ]
+    },
+    {
+      "id": "val_00215",
+      "status": "refined",
+      "issues": [
+        "buggy_code is not sufficiently broken (evalf() returns a Float which might pass loose checks or be considered 'correct value' in some contexts, though technically wrong type. More importantly, for sympy_fix, the bug should be logical or structural to make it a good training example. A common bug is using the wrong binomial formula index or forgetting the -1. Let's make the buggy code use `sp.binomial(n + k, k)` which is incorrect for $(1-x)^{-n}$ expansion coefficient $\binom{n+k-1}{k}$. Or simply returning the term instead of coefficient. The current buggy code uses `evalf()` which converts Integer to Float. While `495.0` != `495` in strict exact match, it's a weak bug. A better bug would be calculating the wrong binomial coefficient.",
+        "sympy_code is clean and correct."
+      ]
+    },
+    {
+      "id": "val_00216",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "buggy_code_not_broken"
+      ],
+      "mech_reason": "buggy_code_passed"
+    },
+    {
+      "id": "val_00218",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00219",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00220",
+      "status": "kept_api_fallback",
+      "error": "Unterminated string starting at: line 4 column 5 (char 42)"
+    },
+    {
+      "id": "val_00221",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00222",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00223",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00224",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00225",
+      "status": "refined",
+      "issues": [
+        "text_solution does not state the final mathematical answer explicitly as required for sympy_explain",
+        "expected_repr is incorrect (actual solution is t=11/3, s=10/3? Let's check: t+s=7, 2t-s=4. Adding them: 3t=11 => t=11/3. Then s = 7 - 11/3 = 10/3. So expected_repr {t: 11/3, s: 10/3} is actually correct mathematically. Wait, let me re-read the text_solution. It describes the code but doesn't give the result values. The rule says 'MUST explicitly state the exact final mathematical answer'. The current text_solution ends with 'Kết quả cuối cùng là một từ điển chứa giá trị của các biến.' which is vague. I need to add the specific values."
+      ]
+    },
+    {
+      "id": "val_00226",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00227",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00228",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00229",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00230",
+      "status": "refined",
+      "issues": [
+        "is_valid_mismatch",
+        "sympy_code_logic_error"
+      ]
+    },
+    {
+      "id": "val_00231",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00232",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 5 column 1892 (char 2756)"
+    },
+    {
+      "id": "val_00233",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00235",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00236",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00237",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00238",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00239",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00240",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00241",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00242",
+      "status": "refined",
+      "issues": [
+        "buggy_code syntax error: 'eq = ... = 0' is invalid Python. Should be sp.Eq(...) or just the expression.",
+        "text_solution contains English sentence 'The proposed solution claims...' which violates lang=vi consistency and style guidelines for student attempts (though this is a correct solution, the mix of languages is poor quality). Actually, looking closer, the text_solution provided in the input is mostly Vietnamese but has some LaTeX formatting issues or mixed language? No, it looks okay except for potential minor phrasing. Wait, the prompt says 'If lang == vi...'. The text_solution is fine. The main issue is buggy_code."
+      ]
+    },
+    {
+      "id": "val_00243",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00244",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "sympy_code uses Python loops instead of SymPy logic for verification",
+        "sympy_code defines unused symbols and conditions"
+      ],
+      "mech_reason": "no_real_sympy:no_sympy_verification_call"
+    },
+    {
+      "id": "val_00246",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00247",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00248",
+      "status": "refined",
+      "issues": [
+        "buggy_code syntax error: '8x**3' is invalid Python/SymPy syntax, should be '8*x**3'. This makes the code fail to parse rather than producing a wrong mathematical result due to logic."
+      ]
+    },
+    {
+      "id": "val_00249",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00250",
+      "status": "refined",
+      "issues": [
+        "problem_contains_self_correction_and_triviality",
+        "problem_not_clean"
+      ]
+    },
+    {
+      "id": "val_00251",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00252",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00253",
+      "status": "refined",
+      "issues": [
+        "text_solution is correct but is_valid is false, creating a mismatch for sympy_verify_solution task.",
+        "sympy_code logic is convoluted and does not directly verify the student's final answer against the correct mathematical result."
+      ]
+    },
+    {
+      "id": "val_00254",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00255",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00256",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 4 column 1922 (char 1959)"
+    },
+    {
+      "id": "val_00257",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00258",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "val_00259",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 5 column 2827 (char 2934)"
+    }
+  ]
+}

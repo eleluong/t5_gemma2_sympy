@@ -1,0 +1,22 @@
+[project]
+name = "t5gemma2-sympy-train"
+version = "0.1.0"
+description = "Bilingual (EN/VI) multi-task SymPy data generation, T5Gemma 2 fine-tuning, and benchmarking"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=5.0.0",
+    "peft>=0.14.0",
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "safetensors>=0.4.5",
+    "sympy>=1.13.0",
+    "openai>=1.60.0",
+    "python-dotenv>=1.0.1",
+    "tqdm>=4.66.0",
+    "sentencepiece>=0.2.0",
+    "protobuf>=4.25.0",
+]
+
+[tool.uv]
+package = false

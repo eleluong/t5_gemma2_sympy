@@ -1,0 +1,521 @@
+{
+  "input": "data/train_raw.jsonl",
+  "output": "data/train_multitask_en_vi.jsonl",
+  "total_in": 86,
+  "total_out": 83,
+  "counts": {
+    "kept": 60,
+    "refined": 23,
+    "dropped": 3
+  },
+  "elapsed_s": 14.58,
+  "logs": [
+    {
+      "id": "train_00000",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00001",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00002",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00003",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation instead of solving math problem",
+        "expected_repr is incorrect (-7 vs -5)"
+      ]
+    },
+    {
+      "id": "train_00004",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00006",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00007",
+      "status": "kept_api_fallback",
+      "error": "Expecting ',' delimiter: line 4 column 2594 (char 2631)"
+    },
+    {
+      "id": "train_00009",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug details",
+        "sympy_code result type mismatch (list vs scalar)"
+      ]
+    },
+    {
+      "id": "train_00010",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00011",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00012",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00013",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00014",
+      "status": "kept_api_fallback",
+      "error": "Unterminated string starting at: line 10 column 22 (char 276)"
+    },
+    {
+      "id": "train_00015",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00016",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00018",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00021",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 9 column 174 (char 738)"
+    },
+    {
+      "id": "train_00022",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00023",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00024",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation instead of solving math problem",
+        "problem statement is fine, but text_solution must be the mathematical derivation"
+      ]
+    },
+    {
+      "id": "train_00025",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00026",
+      "status": "refined",
+      "issues": [
+        "sympy_code does not find the minimum value, it only evaluates at x=7 without justification or optimization logic.",
+        "text_solution is too brief and doesn't explain how to correctly find the minimum using SymPy (e.g., completing the square or calculus).",
+        "buggy_code uses `^` which in standard Python/SymPy context for symbolic math is incorrect for exponentiation, but the fix should demonstrate a proper minimization approach, not just substitution."
+      ]
+    },
+    {
+      "id": "train_00027",
+      "status": "refined",
+      "issues": [
+        "text_solution describes the bug instead of solving the math problem",
+        "sympy_code uses sorted() which may cause issues with symbolic comparison or is unnecessary for simple rationals, but more importantly, the text_solution must be a mathematical derivation"
+      ]
+    },
+    {
+      "id": "train_00028",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00029",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00030",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00031",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00032",
+      "status": "refined",
+      "issues": [
+        "difficulty_mismatch"
+      ]
+    },
+    {
+      "id": "train_00033",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation instead of solving math problem",
+        "buggy_code has syntax error (invalid Python) which might crash before logic check, though acceptable for 'fix' tasks if the goal is to correct syntax. However, standard sympy_fix usually implies logical/mathematical bugs or API misuse. A pure syntax error like `3x` is a Python syntax error, not just a SymPy issue. It's better to have a valid Python script that produces a wrong result or raises a specific SymPy error, OR keep it as is but fix the text solution. The prompt says 'buggy_code must NOT have # comments explaining the bug'. It doesn't strictly forbid syntax errors, but `3x` is invalid Python. If the harness executes `buggy_code`, it will fail with SyntaxError. Usually, we want the buggy code to run and produce a wrong answer or a different type of error. Let's make the buggy code syntactically valid but logically wrong, e.g., using `sp.limit(expr, x, 0)` or similar, or just fixing the text solution to be a mathematical derivation."
+      ]
+    },
+    {
+      "id": "train_00034",
+      "status": "kept_api_fallback",
+      "error": "Invalid \\escape: line 5 column 2739 (char 3335)"
+    },
+    {
+      "id": "train_00036",
+      "status": "refined",
+      "issues": [
+        "buggy_code contains a Python SyntaxError (2x) which prevents execution, making it unsuitable for automated evaluation harnesses that expect runtime errors or logical bugs rather than syntax crashes.",
+        "text_solution explicitly hints at the coding bug ('fails because...'), violating the rule that problem/solution context should not reveal the specific code error in sympy_fix tasks."
+      ]
+    },
+    {
+      "id": "train_00037",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00038",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00039",
+      "status": "refined",
+      "issues": [
+        "text_solution_self_correction"
+      ]
+    },
+    {
+      "id": "train_00040",
+      "status": "refined",
+      "issues": [
+        "math_error_in_solution",
+        "sympy_code_mismatch"
+      ]
+    },
+    {
+      "id": "train_00041",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00042",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction and meta-commentary ('Hãy xem xét lại', 'Vậy giới hạn hợp lý hơn là') which is inappropriate for a final solution.",
+        "The original problem statement in text_solution had a typo (-9 instead of -1) leading to a non-0/0 limit, but the sympy_code solves the corrected version. The text_solution should directly solve the intended problem without narrating the error correction process."
+      ]
+    },
+    {
+      "id": "train_00043",
+      "status": "refined",
+      "issues": [
+        "text_solution_leaks_bug_explanation",
+        "buggy_code_not_plausible_student_error"
+      ]
+    },
+    {
+      "id": "train_00044",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation in sympy_fix task"
+      ]
+    },
+    {
+      "id": "train_00045",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00046",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00048",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00049",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00050",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00051",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00053",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00054",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00055",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution leaks bug explanation instead of solving math problem",
+        "buggy_code has syntax error (3x) which prevents execution, making it unsuitable for 'fix' task where code should run but produce wrong result or be logically flawed"
+      ],
+      "mech_reason": "buggy_code_passed"
+    },
+    {
+      "id": "train_00056",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00057",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation instead of solving math problem"
+      ]
+    },
+    {
+      "id": "train_00060",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00061",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00062",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00063",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00064",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00066",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "text_solution contains meta-commentary 'sai lầm phổ biến' which breaks the persona of a confident student making a mistake.",
+        "sympy_code does not verify the initial condition y(0)=1, only checks if the function satisfies the ODE. Since the error is in the integration constant (due to wrong integral), the resulting function might accidentally satisfy the ODE structure but fail the IC, or the check logic needs to be robust against the specific algebraic error made."
+      ],
+      "mech_reason": "mech_verify_fail:NameError: name 'node' is not defined"
+    },
+    {
+      "id": "train_00067",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00068",
+      "status": "refined",
+      "issues": [
+        "text_solution is not a confident student attempt; it contains meta-commentary ('I verify if...', 'However, typically...') and self-correction logic which violates the `sympy_verify_solution` invalid case guidelines.",
+        "The text_solution should present the flawed reasoning (using Vieta's for sum of all roots instead of just real roots) as a definitive conclusion without hedging."
+      ]
+    },
+    {
+      "id": "train_00069",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00070",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00071",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary about the code bug ('Lỗi nằm ở việc...', 'Mã lỗi có thể đã tính ra...') instead of providing a clean mathematical derivation or explanation suitable for a solution context. For sympy_fix, text_solution should ideally be the correct mathematical reasoning or just omitted if not strictly required, but here it is confusingly written as a debugging report rather than a math solution.",
+        "The prompt asks for `sympy_fix`. The `buggy_code` is valid (it produces a wrong result). The `sympy_code` is valid (it produces the correct result). However, the `text_solution` is poorly formatted for a dataset entry; it reads like an error analysis log rather than a mathematical explanation. It should be rewritten to clearly show the correct integration steps."
+      ]
+    },
+    {
+      "id": "train_00072",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00073",
+      "status": "dropped_post_refine_mech_fail",
+      "issues": [
+        "inconsistent_claimed_answer",
+        "text_solution_matches_true_value"
+      ],
+      "mech_reason": "mech_verify_fail:mismatch: got=True exp=False"
+    },
+    {
+      "id": "train_00074",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction ('is incorrect... Let's expand properly') which violates the requirement for a clean, confident solution in translate tasks.",
+        "text_solution is verbose and includes unnecessary narrative about errors."
+      ]
+    },
+    {
+      "id": "train_00075",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00076",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00077",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00078",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary ('Tôi đã nhầm lẫn...') which violates the requirement for a confident student attempt.",
+        "The error in text_solution is inconsistent: it correctly simplifies to (2±√2)/2 but then claims 1±√2 without a plausible calculation path, making the 'mistake' feel artificial rather than a genuine algebraic slip."
+      ]
+    },
+    {
+      "id": "train_00079",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00080",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00081",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00083",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00084",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00086",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00087",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00088",
+      "status": "refined",
+      "issues": [
+        "text_solution_self_correction_leak"
+      ]
+    },
+    {
+      "id": "train_00089",
+      "status": "refined",
+      "issues": [
+        "text_solution contains self-correction/ambiguity ('Tuy nhiên...') which is not allowed for valid solutions in this task type; it should be a confident, correct derivation.",
+        "sympy_code logic is slightly fragile regarding complex roots check (though it works here, simplifying the verification to direct substitution or using Vieta's identity check is cleaner and more robust)."
+      ]
+    },
+    {
+      "id": "train_00090",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00092",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00093",
+      "status": "refined",
+      "issues": [
+        "buggy_code uses `^` which causes TypeError in Python, not just a logic error, making it less realistic for 'fix' tasks where code usually runs but gives wrong results or has subtle bugs. However, `^` is a common beginner mistake. The bigger issue is that `sympy_code` uses `.subs(sp.Dummy(), C1)` which is fragile and unnecessary if we just extract the solution properly. Also, `text_solution` explains the bug in the *problem* context rather than just solving the math, which is fine for `sympy_fix`, but the `sympy_code` should be robust.",
+        "The `sympy_code` attempts to replace a Dummy symbol with `C1`. `dsolve` returns an equation with a specific constant (usually `C1`). Directly accessing `sol.rhs` might contain `C1` already. If it contains a dummy, substitution is needed. But `sp.Dummy()` creates a *new* dummy, so `subs(sp.Dummy(), C1)` will never match the existing dummy in the solution. This code is logically broken/incorrect for extracting the result reliably.",
+        "The `expected_repr` assumes the constant is named `C1`. SymPy's `dsolve` typically uses `C1`. The buggy code fails due to `^`. The fix should simply use `**`."
+      ]
+    },
+    {
+      "id": "train_00094",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00095",
+      "status": "refined",
+      "issues": [
+        "expected_repr order mismatch with sorted() output"
+      ]
+    },
+    {
+      "id": "train_00096",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00097",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00098",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "train_00099",
+      "status": "refined",
+      "issues": [
+        "text_solution leaks bug explanation (forbidden in sympy_fix)",
+        "buggy_code uses bitwise XOR which is not a standard 'math logic' error but a syntax/operator confusion, acceptable for fix task but text_solution must be pure math reasoning"
+      ]
+    }
+  ]
+}

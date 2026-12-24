@@ -1,0 +1,21 @@
+[package]
+name = "t5gemma2-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["t5gemma2-model/cuda", "candle-core/cuda"]
+flash-attn = ["t5gemma2-model/flash-attn"]
+metal = ["t5gemma2-model/metal", "candle-core/metal"]
+accelerate = ["t5gemma2-model/accelerate"]
+
+[dependencies]
+anyhow.workspace = true
+candle-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+t5gemma2-model = { path = "../t5gemma2-model" }
+tokenizers.workspace = true
