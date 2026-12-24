@@ -1,0 +1,191 @@
+{
+  "inputs": [
+    "data/v2_llm_refined.jsonl",
+    "data/v2_backtranslate_3600.jsonl",
+    "data/v2_prog_2400.jsonl"
+  ],
+  "outputs": {
+    "train": "data/train_v2.jsonl",
+    "val": "data/val_v2.jsonl",
+    "benchmark": "data/benchmark_v2.jsonl"
+  },
+  "filter_stats": {
+    "total_read": 8838,
+    "dropped_dup": 138
+  },
+  "overlaps": {
+    "dedup_hash": 0,
+    "problem_hash": 0,
+    "problem_group_id": 0
+  },
+  "splits": {
+    "train": {
+      "name": "train",
+      "count": 7019,
+      "groups": 3011,
+      "k12_pct": 67.2,
+      "by_lang": {
+        "en": 3457,
+        "vi": 3562
+      },
+      "by_level": {
+        "k12_high": 2902,
+        "k12_middle": 1814,
+        "university": 2303
+      },
+      "by_complexity": {
+        "L1_direct": 1836,
+        "L2_multistep": 3418,
+        "L3_constrained": 1495,
+        "L4_synthesis": 270
+      },
+      "by_task": {
+        "sympy_explain": 70,
+        "sympy_fix": 800,
+        "sympy_latex_to_sympy": 778,
+        "sympy_prove_identity": 95,
+        "sympy_solve": 2507,
+        "sympy_to_math_solution": 990,
+        "sympy_translate": 1285,
+        "sympy_verify_solution": 278,
+        "sympy_verify_step": 103,
+        "sympy_word_problem": 113
+      },
+      "by_skill": {
+        "compute_symbolic": 1544,
+        "debug_sympy_code": 800,
+        "enforce_domain_constraints": 279,
+        "explain_and_translate": 3568,
+        "geometric_algebraization": 48,
+        "localize_step_error": 103,
+        "model_word_problem": 203,
+        "parametric_reasoning": 75,
+        "prove_or_counterexample": 121,
+        "verify_and_audit": 278
+      },
+      "by_style": {
+        "casual_student_phrasing": 811,
+        "clean_latex": 2335,
+        "mixed_chat_informal": 1123,
+        "plain_ascii": 970,
+        "sat_ap_exam_style": 133,
+        "spoken_word_form": 1095,
+        "unicode_math": 264,
+        "vi_thcs_textbook_style": 162,
+        "vi_thpt_exam_style": 126
+      }
+    },
+    "val": {
+      "name": "val",
+      "count": 500,
+      "groups": 500,
+      "k12_pct": 65.0,
+      "by_lang": {
+        "en": 250,
+        "vi": 250
+      },
+      "by_level": {
+        "k12_high": 173,
+        "k12_middle": 152,
+        "university": 175
+      },
+      "by_complexity": {
+        "L1_direct": 157,
+        "L2_multistep": 192,
+        "L3_constrained": 89,
+        "L4_synthesis": 62
+      },
+      "by_task": {
+        "sympy_explain": 46,
+        "sympy_fix": 52,
+        "sympy_latex_to_sympy": 42,
+        "sympy_prove_identity": 46,
+        "sympy_solve": 54,
+        "sympy_to_math_solution": 51,
+        "sympy_translate": 53,
+        "sympy_verify_solution": 54,
+        "sympy_verify_step": 50,
+        "sympy_word_problem": 52
+      },
+      "by_skill": {
+        "compute_symbolic": 33,
+        "debug_sympy_code": 52,
+        "enforce_domain_constraints": 7,
+        "explain_and_translate": 198,
+        "geometric_algebraization": 3,
+        "localize_step_error": 50,
+        "model_word_problem": 53,
+        "parametric_reasoning": 3,
+        "prove_or_counterexample": 47,
+        "verify_and_audit": 54
+      },
+      "by_style": {
+        "casual_student_phrasing": 52,
+        "clean_latex": 85,
+        "mixed_chat_informal": 77,
+        "plain_ascii": 59,
+        "sat_ap_exam_style": 33,
+        "spoken_word_form": 74,
+        "unicode_math": 68,
+        "vi_thcs_textbook_style": 27,
+        "vi_thpt_exam_style": 25
+      }
+    },
+    "benchmark": {
+      "name": "benchmark",
+      "count": 600,
+      "groups": 600,
+      "k12_pct": 66.3,
+      "by_lang": {
+        "en": 300,
+        "vi": 300
+      },
+      "by_level": {
+        "k12_high": 201,
+        "k12_middle": 197,
+        "university": 202
+      },
+      "by_complexity": {
+        "L1_direct": 167,
+        "L2_multistep": 223,
+        "L3_constrained": 138,
+        "L4_synthesis": 72
+      },
+      "by_task": {
+        "sympy_explain": 60,
+        "sympy_fix": 59,
+        "sympy_latex_to_sympy": 59,
+        "sympy_prove_identity": 59,
+        "sympy_solve": 60,
+        "sympy_to_math_solution": 61,
+        "sympy_translate": 62,
+        "sympy_verify_solution": 60,
+        "sympy_verify_step": 60,
+        "sympy_word_problem": 60
+      },
+      "by_skill": {
+        "compute_symbolic": 38,
+        "debug_sympy_code": 59,
+        "enforce_domain_constraints": 5,
+        "explain_and_translate": 244,
+        "geometric_algebraization": 5,
+        "localize_step_error": 60,
+        "model_word_problem": 66,
+        "parametric_reasoning": 3,
+        "prove_or_counterexample": 60,
+        "verify_and_audit": 60
+      },
+      "by_style": {
+        "casual_student_phrasing": 36,
+        "clean_latex": 88,
+        "mixed_chat_informal": 88,
+        "plain_ascii": 73,
+        "sat_ap_exam_style": 42,
+        "spoken_word_form": 103,
+        "unicode_math": 85,
+        "vi_thcs_textbook_style": 53,
+        "vi_thpt_exam_style": 32
+      }
+    }
+  }
+}

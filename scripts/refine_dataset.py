@@ -113,7 +113,7 @@ def mechanical_check_row(row: dict[str, Any], timeout_s: float) -> tuple[bool, s
     if leak is not None:
         return False, f"meta_leak:{leak}"
 
-    if task_type != "sympy_explain":
+    if task_type not in {"sympy_explain", "sympy_to_math_solution"}:
         uses_sp, reason = check_verify_solution_uses_sympy(code)
         if not uses_sp:
             return False, f"no_real_sympy:{reason}"
@@ -184,10 +184,10 @@ def mechanical_check_row(row: dict[str, Any], timeout_s: float) -> tuple[bool, s
         row["target"] = code
         return True, "ok"
 
-    if task_type == "sympy_explain":
+    if task_type in {"sympy_explain", "sympy_to_math_solution"}:
         res = verify_sympy_code(code, expected_repr=row.get("expected_repr"), eval_mode=row.get("eval_mode", "expr_eq"), timeout_s=timeout_s)
         if not (res["syntax_ok"] and res["exec_ok"] and res["match"]):
-            return False, f"explain_fail:{res['error']}"
+            return False, f"{task_type}_fail:{res['error']}"
         row["prompt"] = build_prompt(task_type, row["lang"], {"sympy_code": code})
         row["target"] = row["text_solution"]
         return True, "ok"

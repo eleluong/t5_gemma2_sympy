@@ -764,7 +764,7 @@ def audit_dataset(path: Path, timeout_s: float = 3.0) -> int:
         eval_mode = row.get("eval_mode", "expr_eq")
         expected_repr = row.get("expected_repr")
 
-        if task_type == "sympy_explain":
+        if task_type in {"sympy_explain", "sympy_to_math_solution"}:
             res = verify_sympy_code(code, expected_repr=None, eval_mode="exact", timeout_s=timeout_s)
             passed = res["syntax_ok"] and res["exec_ok"]
         elif task_type in {"sympy_verify_solution", "sympy_prove_identity"}:
