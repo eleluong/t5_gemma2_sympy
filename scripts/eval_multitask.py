@@ -121,6 +121,10 @@ async def run_eval(args: argparse.Namespace) -> None:
     by_task = defaultdict(lambda: {"n": 0, "pass": 0, "syntax": 0, "exec": 0})
     by_diff = defaultdict(lambda: {"n": 0, "pass": 0})
     by_cat = defaultdict(lambda: {"n": 0, "pass": 0})
+    by_level = defaultdict(lambda: {"n": 0, "pass": 0})
+    by_complexity = defaultdict(lambda: {"n": 0, "pass": 0})
+    by_skill = defaultdict(lambda: {"n": 0, "pass": 0})
+    by_topic = defaultdict(lambda: {"n": 0, "pass": 0})
 
     judge_queue: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     detailed: list[dict[str, Any]] = []
@@ -135,6 +139,10 @@ async def run_eval(args: argparse.Namespace) -> None:
         lang = gold.get("lang", "en")
         diff = gold.get("difficulty", "unknown")
         cat = gold.get("category", "unknown")
+        level = gold.get("level")
+        complexity = gold.get("complexity")
+        skill = gold.get("skill")
+        topic = gold.get("topic")
         eval_method = gold.get("eval_method", "llm_judge" if task_type == "sympy_explain" else "mechanical")
         target = gold.get("target", gold.get("sympy_code", ""))
 
@@ -143,6 +151,14 @@ async def run_eval(args: argparse.Namespace) -> None:
         by_task[task_type]["n"] += 1
         by_diff[diff]["n"] += 1
         by_cat[cat]["n"] += 1
+        if level:
+            by_level[level]["n"] += 1
+        if complexity:
+            by_complexity[complexity]["n"] += 1
+        if skill:
+            by_skill[skill]["n"] += 1
+        if topic:
+            by_topic[topic]["n"] += 1
 
         if normalize_code(pred) == normalize_code(target):
             exact_match += 1
@@ -153,18 +169,32 @@ async def run_eval(args: argparse.Namespace) -> None:
             "task_type": task_type,
             "category": cat,
             "difficulty": diff,
+            "level": level,
+            "complexity": complexity,
+            "skill": skill,
+            "topic": topic,
             "eval_method": eval_method,
             "passed": False,
         }
 
         if eval_method == "mechanical":
             mech_total += 1
+            if task_type in {"sympy_verify_solution", "sympy_prove_identity"}:
+                eval_mode = "bool_eq"
+                require_sp = True
+            elif task_type == "sympy_verify_step":
+                eval_mode = "exact"
+                require_sp = True
+            else:
+                eval_mode = gold.get("eval_mode", "expr_eq")
+                require_sp = False
+
             res = verify_sympy_code(
                 pred,
                 expected_repr=gold.get("expected_repr"),
-                eval_mode="bool_eq" if task_type == "sympy_verify_solution" else gold.get("eval_mode", "expr_eq"),
+                eval_mode=eval_mode,
                 timeout_s=args.timeout,
-                require_sympy_verify=(task_type == "sympy_verify_solution"),
+                require_sympy_verify=require_sp,
             )
             if res["caret_error"]:
                 caret_errors += 1
@@ -184,6 +214,14 @@ async def run_eval(args: argparse.Namespace) -> None:
                 by_task[task_type]["pass"] += 1
                 by_diff[diff]["pass"] += 1
                 by_cat[cat]["pass"] += 1
+                if level:
+                    by_level[level]["pass"] += 1
+                if complexity:
+                    by_complexity[complexity]["pass"] += 1
+                if skill:
+                    by_skill[skill]["pass"] += 1
+                if topic:
+                    by_topic[topic]["pass"] += 1
                 record["passed"] = True
             elif args.llm_judge_fallback and client is not None:
                 judge_queue.append((gold, pred, record))
@@ -214,6 +252,14 @@ async def run_eval(args: argparse.Namespace) -> None:
                 by_task[gold.get("task_type", "sympy_explain")]["pass"] += 1
                 by_diff[gold.get("difficulty", "unknown")]["pass"] += 1
                 by_cat[gold.get("category", "unknown")]["pass"] += 1
+                if gold.get("level"):
+                    by_level[gold["level"]]["pass"] += 1
+                if gold.get("complexity"):
+                    by_complexity[gold["complexity"]]["pass"] += 1
+                if gold.get("skill"):
+                    by_skill[gold["skill"]]["pass"] += 1
+                if gold.get("topic"):
+                    by_topic[gold["topic"]]["pass"] += 1
                 record["passed"] = True
 
     print(f"\n=== Multi-Task Bilingual SymPy Evaluation ({args.preds.name}) ===")
@@ -238,6 +284,32 @@ async def run_eval(args: argparse.Namespace) -> None:
             f"  {t:<24} pass={s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})  "
             f"syntax={s['syntax']:3d}  exec={s['exec']:3d}"
         )
+
+    if by_level:
+        print("\n--- By Level ---")
+        for lv in ["k12_middle", "k12_high", "university"]:
+            if lv in by_level:
+                s = by_level[lv]
+                print(f"  {lv:<14} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
+
+    if by_complexity:
+        print("\n--- By Complexity ---")
+        for cx in ["L1_direct", "L2_multistep", "L3_constrained", "L4_synthesis"]:
+            if cx in by_complexity:
+                s = by_complexity[cx]
+                print(f"  {cx:<16} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
+
+    if by_skill:
+        print("\n--- By Skill ---")
+        for sk in sorted(by_skill):
+            s = by_skill[sk]
+            print(f"  {sk:<28} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
+
+    if by_topic:
+        print("\n--- By Topic ---")
+        for tp in sorted(by_topic):
+            s = by_topic[tp]
+            print(f"  {tp:<28} {s['pass']:3d}/{s['n']:3d} ({pct(s['pass'], s['n'])})")
 
     print("\n--- By Difficulty ---")
     for d in ["easy", "medium", "hard"]:
@@ -268,6 +340,10 @@ async def run_eval(args: argparse.Namespace) -> None:
             "by_task": dict(by_task),
             "by_diff": dict(by_diff),
             "by_cat": dict(by_cat),
+            "by_level": dict(by_level),
+            "by_complexity": dict(by_complexity),
+            "by_skill": dict(by_skill),
+            "by_topic": dict(by_topic),
             "details": detailed,
         }
         args.out_report.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")

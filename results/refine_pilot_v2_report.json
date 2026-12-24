@@ -1,0 +1,109 @@
+{
+  "input": "data/pilot_v2_raw.jsonl",
+  "output": "data/pilot_v2_refined.jsonl",
+  "triage": true,
+  "total_in": 16,
+  "total_out": 16,
+  "counts": {
+    "kept_triage": 7,
+    "kept": 4,
+    "refined": 5
+  },
+  "elapsed_s": 27.86,
+  "logs": [
+    {
+      "id": "test_00001",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00002",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00003",
+      "status": "refined",
+      "issues": [
+        "buggy_code_logic_error: The buggy code calculates the correct integral but then multiplies by -1, resulting in -18. While technically 'broken', a more common and instructive bug for `sympy_fix` at this level is incorrect syntax or limits that cause a crash or wrong value directly from the integration call, rather than an arbitrary post-calculation negation which looks like a logic error rather than a coding bug. However, the current bug is valid. A better check is if the problem statement implies finding the area vs signed integral, but here it's just definite integral. Let's look closer. The prompt says `buggy_code` must be broken/wrong. It is wrong (-18 vs 18). But often `sympy_fix` samples prefer bugs like using `integrate(f)` (indefinite) instead of definite, or swapping limits. The current bug `result = F * -1` is a bit artificial. Let's refine to a more standard SymPy usage error, e.g., forgetting to assign the result of integrate correctly or using indefinite integration.",
+        "text_solution_consistency: The text solution is correct. The sympy_code is correct. The expected_repr is correct. The main issue is the quality of the 'bug'. Multiplying by -1 is a trivial logical error, not necessarily a 'code' bug in the sense of API misuse. A better bug would be `sp.integrate(f)` (missing limits) or `sp.integrate(f, (x, 2, -1))` (swapped limits)."
+      ]
+    },
+    {
+      "id": "test_00004",
+      "status": "refined",
+      "issues": [
+        "sympy_code logic is flawed for 'first_bad_step' semantics: it returns 0 if all correct, but should return the index of the first error (1-indexed) or 0 if none. The current code sets result=0 on success, which matches expected_repr='0', but the variable naming and logic structure are slightly ambiguous regarding standard 'first_bad_step' conventions where 0 often means 'no error'. However, looking at the provided `expected_repr` being '0' and `first_bad_step` being 0, the intent is likely that 0 signifies no errors found. But wait, usually `first_bad_step > 0` indicates an error. If the solution is correct, `first_bad_step` should be 0. The code does this. However, the prompt says 'If invalid... text_solution MUST read like a confident student attempt that genuinely makes a mistake.' Here the solution IS valid. So we keep the valid solution. The issue is minor: the code checks steps sequentially. It's fine. Let's look closer. Is there any actual bug? No. The math is correct. The code verifies it correctly. The output is 0. This seems acceptable. Wait, let me re-read criterion 3. 'If invalid...'. This sample is VALID. So we don't need to change the text to have an error. We just need to ensure the sympy code correctly identifies it as valid (result 0). The code does that. Is there anything else? The problem asks for two things: rotations and LCM. The solution provides both. Step 2 gives LCM. Step 3 gives rotations. All good. I will mark as keep unless I find a subtle issue. Actually, `sp.gcd` and `sp.lcm` work on integers. `lcm_val // n1` is integer division. Correct. The code is clean. One small thing: `step1_correct` etc are booleans. The logic `if step1_correct and ...` works. It returns 0. This is correct for a valid solution in this specific harness format (where 0 = no bad step). I will keep it."
+      ]
+    },
+    {
+      "id": "test_00005",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00006",
+      "status": "kept",
+      "issues": []
+    },
+    {
+      "id": "test_00007",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00008",
+      "status": "refined",
+      "issues": [
+        "text_solution_incomplete_answer",
+        "mathematical_terminology_imprecise"
+      ]
+    },
+    {
+      "id": "test_00009",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00010",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00012",
+      "status": "refined",
+      "issues": [
+        "sympy_code uses sp.Abs(v) as the integration variable instead of t, which is invalid syntax/logic for SymPy integrate.",
+        "buggy_code has a similar error but needs to be clearly distinct from the correct logic while remaining plausible."
+      ]
+    },
+    {
+      "id": "test_00013",
+      "status": "kept_api_fallback",
+      "error": "Unterminated string starting at: line 12 column 19 (char 3549)"
+    },
+    {
+      "id": "test_00014",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00015",
+      "status": "refined",
+      "issues": [
+        "text_solution contains meta-commentary about SymPy defaults and base ambiguity which is confusing for a student solution",
+        "text_solution should be a clean mathematical derivation assuming the context implies base-10 log as indicated by the constant '1'"
+      ]
+    },
+    {
+      "id": "test_00016",
+      "status": "kept_triage",
+      "issues": []
+    },
+    {
+      "id": "test_00017",
+      "status": "kept",
+      "issues": []
+    }
+  ]
+}

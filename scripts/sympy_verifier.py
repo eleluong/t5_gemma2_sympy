@@ -66,6 +66,40 @@ _SYMPY_VERIFY_ATTRS = {
     "together",
     "collect",
     "checkodesol",
+    "rsolve",
+    "product",
+    "solve_univariate_inequality",
+    "reduce_inequalities",
+    "diophantine",
+    "crt",
+    "totient",
+    "factorint",
+    "mod_inverse",
+    "divisors",
+    "nullspace",
+    "rank",
+    "jacobian",
+    "hessian",
+    "re",
+    "im",
+    "Abs",
+    "arg",
+    "conjugate",
+    "expand_trig",
+    "expand_log",
+    "logcombine",
+    "radsimp",
+    "combsimp",
+    "solveset",
+    "FiniteSet",
+    "Interval",
+    "Union",
+    "Intersection",
+    "Complement",
+    "EmptySet",
+    "binomial",
+    "factorial",
+    "permutations",
 }
 
 
@@ -93,6 +127,55 @@ def has_caret_operator(code: str) -> bool:
         # Fallback regex when AST fails (strip simple comments)
         stripped = re.sub(r"#.*$", "", code, flags=re.MULTILINE)
         return "^" in stripped
+
+
+def has_bare_float_division(code: str) -> bool:
+    """Detect literal integer division like `1/3` (outside Rational calls).
+
+    Note: `1/2`, `2/3`, etc. evaluate to Python floats in Python 3, which can
+    introduce floating-point artifacts in symbolic SymPy expressions.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left_is_int = isinstance(node.left, ast.Constant) and isinstance(node.left.value, int) and not isinstance(node.left.value, bool)
+            right_is_int = isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and not isinstance(node.right.value, bool)
+            if left_is_int and right_is_int and node.right.value != 0:
+                if node.left.value % node.right.value != 0:
+                    return True
+    return False
+
+
+def ast_skeleton_hash(code: str) -> str:
+    """Hash a normalized AST skeleton (ignoring numeric constants and variable names)
+    to detect structurally identical templates for diversity capping."""
+    try:
+        tree = ast.parse(strip_python_comments(strip_markdown_fences(code)))
+    except SyntaxError:
+        return dedup_hash({"sympy_code": code})
+
+    class _SkeletonNormalizer(ast.NodeTransformer):
+        def visit_Constant(self, node: ast.Constant) -> ast.AST:
+            if isinstance(node.value, bool):
+                return ast.copy_location(ast.Constant(value="__BOOL__"), node)
+            if isinstance(node.value, (int, float, complex)):
+                return ast.copy_location(ast.Constant(value="__NUM__"), node)
+            if isinstance(node.value, str):
+                return ast.copy_location(ast.Constant(value="__STR__"), node)
+            return node
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id in {"sp", "result"}:
+                return node
+            return ast.copy_location(ast.Name(id="__VAR__", ctx=node.ctx), node)
+
+    norm = _SkeletonNormalizer().visit(tree)
+    dump = ast.dump(norm, include_attributes=False)
+    return hashlib.sha256(dump.encode("utf-8")).hexdigest()[:16]
 
 
 def strip_python_comments(code: str) -> str:
@@ -286,6 +369,51 @@ def _dicts_equiv(res: Any, exp: Any, sp: Any) -> bool:
     return True
 
 
+def _ineq_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    """Compare SymPy inequality solutions (Set, Interval, Union, Relational, Boolean)."""
+    if res == exp:
+        return True
+    try:
+        r_set = res.as_set() if hasattr(res, "as_set") else res
+        e_set = exp.as_set() if hasattr(exp, "as_set") else exp
+        if hasattr(r_set, "symmetric_difference") and isinstance(r_set, sp.Set) and isinstance(e_set, sp.Set):
+            if r_set == e_set:
+                return True
+            diff = r_set.symmetric_difference(e_set)
+            if diff is sp.EmptySet or diff == sp.EmptySet:
+                return True
+            if sp.simplify(diff) == sp.EmptySet:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(sp, "Relational") and isinstance(res, sp.Relational) and isinstance(exp, sp.Relational):
+            return bool(sp.simplify(res.lhs - res.rhs - (exp.lhs - exp.rhs)) == 0 and res.rel_op == exp.rel_op)
+    except Exception:  # noqa: BLE001
+        pass
+    return _expr_equiv(res, exp, sp)
+
+
+def _eval_mode_match(res: Any, exp: Any, eval_mode: str, sp: Any) -> bool:
+    if eval_mode == "bool_eq":
+        if isinstance(res, (bool, sp.logic.boolalg.BooleanAtom)):
+            return bool(res) == bool(exp)
+        return False
+    if eval_mode == "expr_eq":
+        return _expr_equiv(res, exp, sp)
+    if eval_mode == "set_eq":
+        return _sets_equiv(res, exp, sp)
+    if eval_mode == "dict_eq":
+        return _dicts_equiv(res, exp, sp)
+    if eval_mode == "ineq_eq":
+        return _ineq_equiv(res, exp, sp)
+    if eval_mode == "ode_eq":
+        return (str(res) == str(exp)) or _expr_equiv(res, exp, sp)
+    if eval_mode == "exact":
+        return str(res).strip() == str(exp).strip() or res == exp
+    return _expr_equiv(res, exp, sp)
+
+
 def _eval_worker(
     code: str,
     expected_repr: str | None,
@@ -330,25 +458,7 @@ def _eval_worker(
                 base_eval_ns[k_name] = v_val
 
         exp = eval(expected_repr, base_eval_ns)  # noqa: S307
-
-        if eval_mode == "bool_eq":
-            # Accept Python bool or SymPy Boolean (BooleanTrue / BooleanFalse)
-            if isinstance(res, (bool, sp.logic.boolalg.BooleanAtom)):
-                ok = bool(res) == bool(exp)
-            else:
-                ok = False
-        elif eval_mode == "expr_eq":
-            ok = _expr_equiv(res, exp, sp)
-        elif eval_mode == "set_eq":
-            ok = _sets_equiv(res, exp, sp)
-        elif eval_mode == "dict_eq":
-            ok = _dicts_equiv(res, exp, sp)
-        elif eval_mode == "ode_eq":
-            ok = (str(res) == str(exp)) or _expr_equiv(res, exp, sp)
-        elif eval_mode == "exact":
-            ok = str(res).strip() == str(exp).strip() or res == exp
-        else:
-            ok = _expr_equiv(res, exp, sp)
+        ok = _eval_mode_match(res, exp, eval_mode, sp)
 
         conn.send(
             {
@@ -419,24 +529,7 @@ def _persistent_worker_loop(req_conn: Any) -> None:
                     eval_ns[k_name] = v_val
 
             exp = eval(expected_repr, eval_ns)  # noqa: S307
-
-            if eval_mode == "bool_eq":
-                if isinstance(res, (bool, sp.logic.boolalg.BooleanAtom)):
-                    ok = bool(res) == bool(exp)
-                else:
-                    ok = False
-            elif eval_mode == "expr_eq":
-                ok = _expr_equiv(res, exp, sp)
-            elif eval_mode == "set_eq":
-                ok = _sets_equiv(res, exp, sp)
-            elif eval_mode == "dict_eq":
-                ok = _dicts_equiv(res, exp, sp)
-            elif eval_mode == "ode_eq":
-                ok = (str(res) == str(exp)) or _expr_equiv(res, exp, sp)
-            elif eval_mode == "exact":
-                ok = str(res).strip() == str(exp).strip() or res == exp
-            else:
-                ok = _expr_equiv(res, exp, sp)
+            ok = _eval_mode_match(res, exp, eval_mode, sp)
 
             req_conn.send(
                 {
@@ -631,19 +724,30 @@ def audit_dataset(path: Path, timeout_s: float = 3.0) -> int:
     by_lang: Counter[str] = Counter()
     by_cat: Counter[str] = Counter()
     by_diff: Counter[str] = Counter()
+    by_level: Counter[str] = Counter()
+    by_complexity: Counter[str] = Counter()
+    by_skill: Counter[str] = Counter()
     failures: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
+    skeleton_counts: Counter[str] = Counter()
     dups = 0
+    float_div_warnings = 0
 
     for row in rows:
         tid = row.get("id", "?")
         task_type = row.get("task_type", "sympy_translate")
         lang = row.get("lang", "en")
-        cat = row.get("category", "?")
+        cat = row.get("topic") or row.get("category", "?")
         diff = row.get("difficulty", "?")
         by_lang[lang] += 1
         by_cat[cat] += 1
         by_diff[diff] += 1
+        if "level" in row:
+            by_level[row["level"]] += 1
+        if "complexity" in row:
+            by_complexity[row["complexity"]] += 1
+        if "skill" in row:
+            by_skill[row["skill"]] += 1
         by_task[task_type]["total"] += 1
 
         h = dedup_hash(row)
@@ -653,18 +757,30 @@ def audit_dataset(path: Path, timeout_s: float = 3.0) -> int:
 
         # Verify source/target SymPy code
         code = row.get("sympy_code", "")
+        skeleton_counts[ast_skeleton_hash(code)] += 1
+        if has_bare_float_division(code):
+            float_div_warnings += 1
+
         eval_mode = row.get("eval_mode", "expr_eq")
         expected_repr = row.get("expected_repr")
 
         if task_type == "sympy_explain":
-            # For explain, verify the input sympy_code executes cleanly (no expected_repr check needed if text)
             res = verify_sympy_code(code, expected_repr=None, eval_mode="exact", timeout_s=timeout_s)
             passed = res["syntax_ok"] and res["exec_ok"]
-        elif task_type == "sympy_verify_solution":
+        elif task_type in {"sympy_verify_solution", "sympy_prove_identity"}:
             res = verify_sympy_code(
                 code,
                 expected_repr=expected_repr,
                 eval_mode="bool_eq",
+                timeout_s=timeout_s,
+                require_sympy_verify=True,
+            )
+            passed = res["syntax_ok"] and res["exec_ok"] and res["match"] and res["verify_anti_shortcut_ok"]
+        elif task_type == "sympy_verify_step":
+            res = verify_sympy_code(
+                code,
+                expected_repr=expected_repr,
+                eval_mode="exact",
                 timeout_s=timeout_s,
                 require_sympy_verify=True,
             )
@@ -686,15 +802,23 @@ def audit_dataset(path: Path, timeout_s: float = 3.0) -> int:
 
     pct = (100.0 * ok_count / total) if total else 0.0
     print(f"=== Dataset Audit: {path} ===")
-    print(f"Total rows:   {total}")
-    print(f"Verified OK:  {ok_count}/{total} ({pct:.1f}%)")
-    print(f"Duplicates:   {dups}")
-    print(f"By language:  {dict(by_lang)}")
-    print(f"By difficulty:{dict(by_diff)}")
+    print(f"Total rows:           {total}")
+    print(f"Verified OK:          {ok_count}/{total} ({pct:.1f}%)")
+    print(f"Duplicates:           {dups}")
+    print(f"Unique AST skeletons: {len(skeleton_counts)}/{total}")
+    print(f"Float-div warnings:   {float_div_warnings}")
+    print(f"By language:          {dict(by_lang)}")
+    if by_level:
+        print(f"By level:             {dict(sorted(by_level.items()))}")
+    if by_complexity:
+        print(f"By complexity:        {dict(sorted(by_complexity.items()))}")
+    if by_skill:
+        print(f"By skill:             {dict(sorted(by_skill.items()))}")
+    print(f"By difficulty:        {dict(by_diff)}")
     print("By task:")
     for t, c in sorted(by_task.items()):
         print(f"  {t:<24} {c['passed']:4d}/{c['total']:4d}")
-    print(f"Categories ({len(by_cat)}): {dict(sorted(by_cat.items()))}")
+    print(f"Topics/Categories ({len(by_cat)}): {dict(sorted(by_cat.items()))}")
 
     if failures:
         print(f"\nFailures ({len(failures)}):")
