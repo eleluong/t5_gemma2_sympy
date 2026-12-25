@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from generate_deepseek_data import build_prompt  # noqa: E402
+from prompts import build_prompt  # noqa: E402
 from sympy_verifier import load_jsonl, verify_sympy_code  # noqa: E402
 
 
@@ -46,6 +46,9 @@ def upgrade_file(
     out: Path,
     timeout_s: float,
     drop_collapsed: bool,
+    reformat_all: bool,
+    header_prob: float,
+    paraphrase_prob: float,
     tokenizer: Any | None,
     max_input_len: int,
     max_target_len: int,
@@ -66,21 +69,27 @@ def upgrade_file(
 
         if tt in {"sympy_explain", "sympy_to_math_solution"}:
             code = row.get("sympy_code", "")
-            res = verify_sympy_code(code, expected_repr=None, eval_mode="exact", timeout_s=timeout_s)
-            if not (res["syntax_ok"] and res["exec_ok"] and res["result_repr"] is not None):
-                stats["dropped_exec_fail"] += 1
-                continue
-            comp_res = str(res["result_repr"])
-            row["computed_result"] = comp_res
-            use_header = row.get("prompt", "").startswith("[task:")
+            comp_res = row.get("computed_result")
+            if not comp_res:
+                res = verify_sympy_code(code, expected_repr=None, eval_mode="exact", timeout_s=timeout_s)
+                if not (res["syntax_ok"] and res["exec_ok"] and res["result_repr"] is not None):
+                    stats["dropped_exec_fail"] += 1
+                    continue
+                comp_res = str(res["result_repr"])
+                row["computed_result"] = comp_res
+            stats["upgraded_tool_grounded"] += 1
+
+        if reformat_all or tt in {"sympy_explain", "sympy_to_math_solution"}:
+            use_header = rng.random() < header_prob
+            use_para = rng.random() < paraphrase_prob
             row["prompt"] = build_prompt(
                 tt,
                 row.get("lang", "en"),
-                {"sympy_code": code, "computed_result": comp_res},
-                rng=rng if tt == "sympy_to_math_solution" else None,
+                row,
+                rng=rng if use_para else None,
                 use_header=use_header,
             )
-            stats["upgraded_tool_grounded"] += 1
+            stats["reformatted"] += 1
 
         if tokenizer is not None:
             in_len = len(tokenizer(row["prompt"], add_special_tokens=True)["input_ids"])
@@ -109,6 +118,9 @@ def main() -> None:
     parser.add_argument("--outputs", type=Path, nargs="+", required=True)
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--drop-collapsed-verify-step", action="store_true")
+    parser.add_argument("--reformat-all", action="store_true", help="Re-render ALL tasks using unified clean scripts/prompts.py")
+    parser.add_argument("--header-prob", type=float, default=0.6, help="Fraction of rows keeping `[task: ... | lang: ...]` header")
+    parser.add_argument("--paraphrase-prob", type=float, default=0.6, help="Fraction of rows sampling natural prompt paraphrases")
     parser.add_argument("--check-token-len", action="store_true")
     parser.add_argument("--tokenizer-model", type=str, default="checkpoints/t5_gemma2_270m_270m_sympy")
     parser.add_argument("--max-input-len", type=int, default=768)
@@ -132,6 +144,9 @@ def main() -> None:
             out=out,
             timeout_s=args.timeout,
             drop_collapsed=args.drop_collapsed_verify_step,
+            reformat_all=args.reformat_all,
+            header_prob=args.header_prob,
+            paraphrase_prob=args.paraphrase_prob,
             tokenizer=tokenizer,
             max_input_len=args.max_input_len,
             max_target_len=args.max_target_len,
