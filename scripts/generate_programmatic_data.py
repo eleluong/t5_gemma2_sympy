@@ -26,7 +26,7 @@ from typing import Any
 import sympy as sp
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from generate_deepseek_data import build_prompt  # noqa: E402
+from prompts import build_prompt  # noqa: E402
 from sympy_verifier import (  # noqa: E402
     ast_skeleton_hash,
     dedup_hash,
