@@ -1,4 +1,5 @@
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -7,8 +8,9 @@ use anyhow::Context;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use t5gemma2_model::{
-    generate, generate_with_hook_and_stop, parse_compute_type, select_device, GenerationConfig,
-    LoadOptions, NoopHook, SummaryCollector, T5Gemma2ForConditionalGeneration,
+    generate, generate_batch, generate_batch_with_hook_and_stop, generate_with_hook_and_stop,
+    parse_compute_type, select_device, GenerationConfig, LoadOptions, NoopHook, SummaryCollector,
+    T5Gemma2ForConditionalGeneration,
 };
 use tokenizers::{Tokenizer, TruncationParams};
 
@@ -63,6 +65,26 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     temperature: f64,
 
+    /// Optional nucleus sampling top-p (e.g. 0.95).
+    #[arg(long)]
+    top_p: Option<f64>,
+
+    /// Base RNG seed for stochastic sampling.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Number of candidate rollouts to generate per prompt (1 = standard eval, >1 = DPO rollouts).
+    #[arg(long, default_value_t = 1)]
+    num_samples: usize,
+
+    /// When --num-samples > 1, make sample 0 greedy (temp=0.0) and samples 1..K-1 stochastic.
+    #[arg(long, default_value_t = false)]
+    include_greedy: bool,
+
+    /// Resume into an existing --out-preds JSONL, skipping prompt IDs with >= --num-samples rows.
+    #[arg(long, default_value_t = false)]
+    resume: bool,
+
     /// Number of few-shot demonstrations prepended to each prompt (0 = zero-shot).
     #[arg(long, default_value_t = 2)]
     few_shot: usize,
@@ -74,15 +96,23 @@ struct Args {
     /// Number of warmup runs before timing.
     #[arg(long, default_value_t = 1)]
     warmup: usize,
+
+    /// Batch size for inference (1 = sequential, >1 = length-bucketed batched generation).
+    #[arg(long, default_value_t = 1)]
+    batch_size: usize,
 }
 
 #[derive(Debug, Deserialize)]
 struct TaskRow {
     id: String,
+    #[serde(default)]
     category: String,
+    #[serde(default)]
     difficulty: String,
     prompt: String,
+    #[serde(default)]
     text_solution: String,
+    #[serde(default)]
     sympy_code: String,
 }
 
@@ -91,6 +121,10 @@ struct PredRow {
     id: String,
     category: String,
     difficulty: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_idx: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strategy: Option<String>,
     input_tokens: usize,
     output_tokens: usize,
     encode_ms: f64,
@@ -101,6 +135,11 @@ struct PredRow {
     stopped_on_eos: bool,
     prediction: String,
     raw_output: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExistingPredId {
+    id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,10 +153,12 @@ struct BenchSummary {
     gpu_weight_mb: f64,
     load_ms: f64,
     num_tasks: usize,
+    batch_size: usize,
     few_shot: usize,
     max_new_tokens: usize,
     total_input_tokens: usize,
     total_output_tokens: usize,
+    wall_total_ms: f64,
     mean_encode_ms: f64,
     mean_ttft_ms: f64,
     mean_decode_ms: f64,
@@ -211,9 +252,12 @@ fn main() -> anyhow::Result<()> {
         .map(|l| serde_json::from_str(&l))
         .collect::<Result<_, _>>()?;
 
+    let num_samples = args.num_samples.max(1);
     let gen_cfg = GenerationConfig {
         max_new_tokens: args.max_new_tokens,
         temperature: args.temperature,
+        top_p: args.top_p,
+        seed: args.seed,
         ..Default::default()
     };
 
@@ -225,8 +269,28 @@ fn main() -> anyhow::Result<()> {
         eval_tasks.truncate(lim);
     }
 
+    // Optional resume: skip prompt IDs that already have >= num_samples rows in out_preds.
+    let mut skipped_resumed = 0usize;
+    if args.resume && args.out_preds.exists() {
+        let existing_file = File::open(&args.out_preds)?;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for line in BufReader::new(existing_file).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<ExistingPredId>(&line) {
+                *counts.entry(rec.id).or_insert(0) += 1;
+            }
+        }
+        let before = eval_tasks.len();
+        eval_tasks.retain(|t| counts.get(&t.id).copied().unwrap_or(0) < num_samples);
+        skipped_resumed = before - eval_tasks.len();
+    }
+
+    let batch_size = args.batch_size.max(1);
+
     println!(
-        "Loaded T5Gemma2 from {} on {:?} (act={:?}, quant={:?}, vision={}, total_text={:.1} MB, gpu_vram={:.1} MB) in {:.1} ms | demos={} | eval_tasks={}",
+        "Loaded T5Gemma2 from {} on {:?} (act={:?}, quant={:?}, vision={}, total_text={:.1} MB, gpu_vram={:.1} MB) in {:.1} ms | demos={} | eval_tasks={} (resumed_skip={}) | batch_size={} | num_samples={} (greedy0={})",
         args.model_dir.display(),
         device,
         model.dtype(),
@@ -236,21 +300,43 @@ fn main() -> anyhow::Result<()> {
         gpu_weight_mb,
         load_ms,
         demos.len(),
-        eval_tasks.len()
+        eval_tasks.len(),
+        skipped_resumed,
+        batch_size,
+        num_samples,
+        args.include_greedy && num_samples > 1
     );
 
-    // Warmup
-    if let Some(first) = eval_tasks.first() {
-        let prompt = build_prompt(first, &demos);
+    // Pre-tokenize all eval tasks so we can length-bucket batches when batch_size > 1.
+    let mut encoded_tasks: Vec<(usize, &TaskRow, Vec<u32>)> = Vec::with_capacity(eval_tasks.len());
+    for (orig_idx, task) in eval_tasks.iter().enumerate() {
+        let prompt = build_prompt(task, &demos);
         let enc = tokenizer
             .encode(prompt, true)
             .map_err(|e| anyhow::anyhow!("tokenize failed: {e}"))?;
+        encoded_tasks.push((orig_idx, *task, enc.get_ids().to_vec()));
+    }
+
+    // Warmup
+    if !encoded_tasks.is_empty() {
         let warm_cfg = GenerationConfig {
             max_new_tokens: 8,
             ..gen_cfg.clone()
         };
-        for _ in 0..args.warmup {
-            let _ = generate(&model, enc.get_ids(), None, &warm_cfg)?;
+        if batch_size == 1 {
+            let ids = &encoded_tasks[0].2;
+            for _ in 0..args.warmup {
+                let _ = generate(&model, ids, None, &warm_cfg)?;
+            }
+        } else {
+            let warm_n = batch_size.min(encoded_tasks.len());
+            let warm_refs: Vec<&[u32]> = encoded_tasks[..warm_n]
+                .iter()
+                .map(|(_, _, ids)| ids.as_slice())
+                .collect();
+            for _ in 0..args.warmup {
+                let _ = generate_batch(&model, &warm_refs, &warm_cfg)?;
+            }
         }
     }
 
@@ -261,74 +347,293 @@ fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut preds_file = File::create(&args.out_preds)?;
-    let mut rows = Vec::with_capacity(eval_tasks.len());
+    let mut preds_file = if args.resume && args.out_preds.exists() {
+        OpenOptions::new().append(true).open(&args.out_preds)?
+    } else {
+        File::create(&args.out_preds)?
+    };
+    let mut rows = Vec::with_capacity(eval_tasks.len() * num_samples);
     let mut prof = if args.profile {
         Some(SummaryCollector::new(true))
     } else {
         None
     };
 
-    for (idx, task) in eval_tasks.iter().enumerate() {
-        let prompt = build_prompt(task, &demos);
-        let enc = tokenizer
-            .encode(prompt, true)
-            .map_err(|e| anyhow::anyhow!("tokenize failed: {e}"))?;
-        let input_ids = enc.get_ids();
-        let stop_ref = args.stop.as_deref();
-        let tok_ref = &tokenizer;
-        let stop_fn = |ids: &[u32]| -> bool {
-            if let Some(stop_str) = stop_ref {
-                if let Ok(decoded) = tok_ref.decode(ids, true) {
-                    return decoded.contains(stop_str);
+    let t_wall_all = Instant::now();
+    let mut wall_decode_ms = 0.0f64;
+
+    if num_samples > 1 {
+        // Multi-sample DPO rollout mode: expand into (task, input_ids, sample_idx, is_greedy) jobs,
+        // length-bucketed so all K copies of a prompt share identical encoder length with zero waste.
+        encoded_tasks.sort_by_key(|(orig_idx, _, ids)| (ids.len(), *orig_idx));
+
+        let mut greedy_jobs: Vec<(usize, &TaskRow, &[u32], usize)> = Vec::new();
+        let mut sample_jobs: Vec<(usize, &TaskRow, &[u32], usize)> = Vec::new();
+        for (idx, (_, task, ids)) in encoded_tasks.iter().enumerate() {
+            if args.include_greedy {
+                greedy_jobs.push((idx, *task, ids.as_slice(), 0));
+                for s in 1..num_samples {
+                    sample_jobs.push((idx, *task, ids.as_slice(), s));
+                }
+            } else {
+                for s in 0..num_samples {
+                    sample_jobs.push((idx, *task, ids.as_slice(), s));
                 }
             }
-            false
-        };
-        let out = if let Some(ref mut collector) = prof {
-            generate_with_hook_and_stop(&model, input_ids, None, &gen_cfg, collector, stop_fn)?
-        } else {
-            let mut noop = NoopHook;
-            generate_with_hook_and_stop(&model, input_ids, None, &gen_cfg, &mut noop, stop_fn)?
-        };
-        let raw_output = tokenizer
-            .decode(&out.token_ids, true)
-            .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
-        let prediction = clean_prediction(&raw_output);
+        }
 
-        println!(
-            "[{:02}/{:02}] {:<8} ({:<20}) in={:3} out={:2} enc={:6.1}ms ttft={:6.1}ms dec={:7.1}ms ({:5.1} tok/s) eos={}",
-            idx + 1,
-            eval_tasks.len(),
-            task.id,
-            task.category,
-            input_ids.len(),
-            out.num_generated_tokens,
-            out.encode_ms,
-            out.ttft_ms,
-            out.decode_ms,
-            out.decode_tok_per_sec,
-            out.stopped_on_eos
-        );
+        let total_jobs = greedy_jobs.len() + sample_jobs.len();
+        let mut done_jobs = 0usize;
 
-        let row = PredRow {
-            id: task.id.clone(),
-            category: task.category.clone(),
-            difficulty: task.difficulty.clone(),
-            input_tokens: input_ids.len(),
-            output_tokens: out.num_generated_tokens,
-            encode_ms: out.encode_ms,
-            ttft_ms: out.ttft_ms,
-            decode_ms: out.decode_ms,
-            total_ms: out.total_ms,
-            decode_tok_per_sec: out.decode_tok_per_sec,
-            stopped_on_eos: out.stopped_on_eos,
-            prediction,
-            raw_output,
+        let greedy_cfg = GenerationConfig {
+            temperature: 0.0,
+            top_p: None,
+            ..gen_cfg.clone()
         };
-        writeln!(preds_file, "{}", serde_json::to_string(&row)?)?;
-        rows.push(row);
+
+        let passes: [(&str, &Vec<(usize, &TaskRow, &[u32], usize)>, &GenerationConfig); 2] = [
+            ("greedy", &greedy_jobs, &greedy_cfg),
+            ("sample", &sample_jobs, &gen_cfg),
+        ];
+
+        for (strategy_name, jobs, base_cfg) in passes {
+            if jobs.is_empty() {
+                continue;
+            }
+            for (chunk_idx, chunk) in jobs.chunks(batch_size).enumerate() {
+                let batch_refs: Vec<&[u32]> = chunk.iter().map(|(_, _, ids, _)| *ids).collect();
+                let chunk_cfg = GenerationConfig {
+                    seed: base_cfg
+                        .seed
+                        .wrapping_add((chunk_idx as u64).wrapping_mul(10007)),
+                    ..base_cfg.clone()
+                };
+                let stop_ref = args.stop.as_deref();
+                let tok_ref = &tokenizer;
+                let stop_fn = |_b: usize, ids: &[u32]| -> bool {
+                    if let Some(stop_str) = stop_ref {
+                        if let Ok(decoded) = tok_ref.decode(ids, true) {
+                            return decoded.contains(stop_str);
+                        }
+                    }
+                    false
+                };
+
+                let t_chunk = Instant::now();
+                let outs = if let Some(ref mut collector) = prof {
+                    generate_batch_with_hook_and_stop(
+                        &model,
+                        &batch_refs,
+                        &chunk_cfg,
+                        collector,
+                        stop_fn,
+                    )?
+                } else {
+                    let mut noop = NoopHook;
+                    generate_batch_with_hook_and_stop(
+                        &model,
+                        &batch_refs,
+                        &chunk_cfg,
+                        &mut noop,
+                        stop_fn,
+                    )?
+                };
+                let chunk_total_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+                let chunk_enc_ms = outs.first().map(|o| o.encode_ms).unwrap_or(0.0);
+                let chunk_dec_ms = (chunk_total_ms - chunk_enc_ms).max(0.0);
+                wall_decode_ms += chunk_dec_ms;
+
+                let mut chunk_out_tokens = 0usize;
+                let max_in = chunk.iter().map(|(_, _, ids, _)| ids.len()).max().unwrap_or(0);
+                for ((_, task, input_ids, sample_idx), out) in chunk.iter().zip(outs.into_iter()) {
+                    chunk_out_tokens += out.num_generated_tokens;
+                    let raw_output = tokenizer
+                        .decode(&out.token_ids, true)
+                        .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
+                    let prediction = clean_prediction(&raw_output);
+                    let row = PredRow {
+                        id: task.id.clone(),
+                        category: task.category.clone(),
+                        difficulty: task.difficulty.clone(),
+                        sample_idx: Some(*sample_idx),
+                        strategy: Some(strategy_name.to_string()),
+                        input_tokens: input_ids.len(),
+                        output_tokens: out.num_generated_tokens,
+                        encode_ms: out.encode_ms,
+                        ttft_ms: out.ttft_ms,
+                        decode_ms: out.decode_ms,
+                        total_ms: out.total_ms,
+                        decode_tok_per_sec: out.decode_tok_per_sec,
+                        stopped_on_eos: out.stopped_on_eos,
+                        prediction,
+                        raw_output,
+                    };
+                    writeln!(preds_file, "{}", serde_json::to_string(&row)?)?;
+                    rows.push(row);
+                }
+                preds_file.flush()?;
+                let start_idx = done_jobs + 1;
+                done_jobs += chunk.len();
+                let batch_tok_s = if chunk_dec_ms > 0.0 {
+                    (chunk_out_tokens as f64) / (chunk_dec_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                println!(
+                    "[{:04}-{:04}/{:04}] ({:<6}) batch={:2} max_in={:3} out={:4} enc={:6.1}ms dec={:7.1}ms ({:6.1} agg tok/s)",
+                    start_idx,
+                    done_jobs,
+                    total_jobs,
+                    strategy_name,
+                    chunk.len(),
+                    max_in,
+                    chunk_out_tokens,
+                    chunk_enc_ms,
+                    chunk_dec_ms,
+                    batch_tok_s,
+                );
+            }
+        }
+    } else if batch_size == 1 {
+        for (idx, (_, task, input_ids)) in encoded_tasks.iter().enumerate() {
+            let stop_ref = args.stop.as_deref();
+            let tok_ref = &tokenizer;
+            let stop_fn = |ids: &[u32]| -> bool {
+                if let Some(stop_str) = stop_ref {
+                    if let Ok(decoded) = tok_ref.decode(ids, true) {
+                        return decoded.contains(stop_str);
+                    }
+                }
+                false
+            };
+            let out = if let Some(ref mut collector) = prof {
+                generate_with_hook_and_stop(&model, input_ids, None, &gen_cfg, collector, stop_fn)?
+            } else {
+                let mut noop = NoopHook;
+                generate_with_hook_and_stop(&model, input_ids, None, &gen_cfg, &mut noop, stop_fn)?
+            };
+            wall_decode_ms += out.decode_ms;
+            let raw_output = tokenizer
+                .decode(&out.token_ids, true)
+                .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
+            let prediction = clean_prediction(&raw_output);
+
+            println!(
+                "[{:02}/{:02}] {:<8} ({:<20}) in={:3} out={:2} enc={:6.1}ms ttft={:6.1}ms dec={:7.1}ms ({:5.1} tok/s) eos={}",
+                idx + 1,
+                eval_tasks.len(),
+                task.id,
+                task.category,
+                input_ids.len(),
+                out.num_generated_tokens,
+                out.encode_ms,
+                out.ttft_ms,
+                out.decode_ms,
+                out.decode_tok_per_sec,
+                out.stopped_on_eos
+            );
+
+            let row = PredRow {
+                id: task.id.clone(),
+                category: task.category.clone(),
+                difficulty: task.difficulty.clone(),
+                sample_idx: None,
+                strategy: None,
+                input_tokens: input_ids.len(),
+                output_tokens: out.num_generated_tokens,
+                encode_ms: out.encode_ms,
+                ttft_ms: out.ttft_ms,
+                decode_ms: out.decode_ms,
+                total_ms: out.total_ms,
+                decode_tok_per_sec: out.decode_tok_per_sec,
+                stopped_on_eos: out.stopped_on_eos,
+                prediction,
+                raw_output,
+            };
+            writeln!(preds_file, "{}", serde_json::to_string(&row)?)?;
+            rows.push(row);
+        }
+    } else {
+        // Sort by input length ascending to minimize encoder padding waste within each batch.
+        encoded_tasks.sort_by_key(|(orig_idx, _, ids)| (ids.len(), *orig_idx));
+        let total_tasks = encoded_tasks.len();
+        let mut done_count = 0usize;
+
+        for chunk in encoded_tasks.chunks(batch_size) {
+            let batch_refs: Vec<&[u32]> = chunk.iter().map(|(_, _, ids)| ids.as_slice()).collect();
+            let stop_ref = args.stop.as_deref();
+            let tok_ref = &tokenizer;
+            let stop_fn = |_b: usize, ids: &[u32]| -> bool {
+                if let Some(stop_str) = stop_ref {
+                    if let Ok(decoded) = tok_ref.decode(ids, true) {
+                        return decoded.contains(stop_str);
+                    }
+                }
+                false
+            };
+
+            let t_chunk = Instant::now();
+            let outs = if let Some(ref mut collector) = prof {
+                generate_batch_with_hook_and_stop(&model, &batch_refs, &gen_cfg, collector, stop_fn)?
+            } else {
+                let mut noop = NoopHook;
+                generate_batch_with_hook_and_stop(&model, &batch_refs, &gen_cfg, &mut noop, stop_fn)?
+            };
+            let chunk_total_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+            let chunk_enc_ms = outs.first().map(|o| o.encode_ms).unwrap_or(0.0);
+            let chunk_dec_ms = (chunk_total_ms - chunk_enc_ms).max(0.0);
+            wall_decode_ms += chunk_dec_ms;
+
+            let mut chunk_out_tokens = 0usize;
+            let max_in = chunk.iter().map(|(_, _, ids)| ids.len()).max().unwrap_or(0);
+            for ((_, task, input_ids), out) in chunk.iter().zip(outs.into_iter()) {
+                chunk_out_tokens += out.num_generated_tokens;
+                let raw_output = tokenizer
+                    .decode(&out.token_ids, true)
+                    .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
+                let prediction = clean_prediction(&raw_output);
+                let row = PredRow {
+                    id: task.id.clone(),
+                    category: task.category.clone(),
+                    difficulty: task.difficulty.clone(),
+                    sample_idx: None,
+                    strategy: None,
+                    input_tokens: input_ids.len(),
+                    output_tokens: out.num_generated_tokens,
+                    encode_ms: out.encode_ms,
+                    ttft_ms: out.ttft_ms,
+                    decode_ms: out.decode_ms,
+                    total_ms: out.total_ms,
+                    decode_tok_per_sec: out.decode_tok_per_sec,
+                    stopped_on_eos: out.stopped_on_eos,
+                    prediction,
+                    raw_output,
+                };
+                writeln!(preds_file, "{}", serde_json::to_string(&row)?)?;
+                rows.push(row);
+            }
+            let start_idx = done_count + 1;
+            done_count += chunk.len();
+            let batch_tok_s = if chunk_dec_ms > 0.0 {
+                (chunk_out_tokens as f64) / (chunk_dec_ms / 1000.0)
+            } else {
+                0.0
+            };
+            println!(
+                "[{:03}-{:03}/{:03}] batch={:2} max_in={:3} out={:4} enc={:6.1}ms dec={:7.1}ms ({:6.1} agg tok/s)",
+                start_idx,
+                done_count,
+                total_tasks,
+                chunk.len(),
+                max_in,
+                chunk_out_tokens,
+                chunk_enc_ms,
+                chunk_dec_ms,
+                batch_tok_s,
+            );
+        }
     }
+    let wall_total_ms = t_wall_all.elapsed().as_secs_f64() * 1000.0;
 
     let n = rows.len().max(1) as f64;
     let total_in: usize = rows.iter().map(|r| r.input_tokens).sum();
@@ -347,10 +652,12 @@ fn main() -> anyhow::Result<()> {
         gpu_weight_mb,
         load_ms,
         num_tasks: rows.len(),
+        batch_size,
         few_shot: demos.len(),
         max_new_tokens: args.max_new_tokens,
         total_input_tokens: total_in,
         total_output_tokens: total_out,
+        wall_total_ms,
         mean_encode_ms: rows.iter().map(|r| r.encode_ms).sum::<f64>() / n,
         mean_ttft_ms: rows.iter().map(|r| r.ttft_ms).sum::<f64>() / n,
         mean_decode_ms: total_dec_ms / n,
@@ -358,8 +665,8 @@ fn main() -> anyhow::Result<()> {
         p50_total_ms: percentile(&totals, 0.50),
         p95_total_ms: percentile(&totals, 0.95),
         mean_decode_tok_per_sec: rows.iter().map(|r| r.decode_tok_per_sec).sum::<f64>() / n,
-        aggregate_decode_tok_per_sec: if total_dec_ms > 0.0 {
-            (total_out as f64) / (total_dec_ms / 1000.0)
+        aggregate_decode_tok_per_sec: if wall_decode_ms > 0.0 {
+            (total_out as f64) / (wall_decode_ms / 1000.0)
         } else {
             0.0
         },

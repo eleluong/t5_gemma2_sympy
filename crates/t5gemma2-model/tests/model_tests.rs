@@ -664,3 +664,46 @@ fn test_sampling_greedy_topk_topp_repetition_penalty_and_stop() {
     assert_eq!(out.num_generated_tokens, 2);
     assert!(out.stopped_on_eos);
 }
+
+#[test]
+fn test_generate_batch_matches_single_and_early_stop() {
+    use t5gemma2_model::{generate_batch, generate_batch_with_hook_and_stop};
+
+    let (model, _) = make_tiny_multimodal_model(false);
+    let p1: &[u32] = &[2, 10, 15, 1];
+    let p2: &[u32] = &[2, 7, 11, 18, 25, 31, 1];
+    let p3: &[u32] = &[2, 4, 1];
+
+    let cfg = GenerationConfig {
+        max_new_tokens: 8,
+        temperature: 0.0,
+        eos_token_ids: Some(vec![999]), // force full decode to test token-for-token parity
+        ..Default::default()
+    };
+
+    let s1 = generate(&model, p1, None, &cfg).unwrap();
+    let s2 = generate(&model, p2, None, &cfg).unwrap();
+    let s3 = generate(&model, p3, None, &cfg).unwrap();
+
+    let batched = generate_batch(&model, &[p1, p2, p3], &cfg).unwrap();
+    assert_eq!(batched.len(), 3);
+    assert_eq!(batched[0].token_ids, s1.token_ids);
+    assert_eq!(batched[1].token_ids, s2.token_ids);
+    assert_eq!(batched[2].token_ids, s3.token_ids);
+
+    // Per-item early stop: stop item 0 at 2 tokens, item 1 at 5 tokens, item 2 at 3 tokens.
+    let limits = [2usize, 5, 3];
+    let mut noop = NoopHook;
+    let stopped =
+        generate_batch_with_hook_and_stop(&model, &[p1, p2, p3], &cfg, &mut noop, |b, gen| {
+            gen.len() >= limits[b]
+        })
+        .unwrap();
+    for (b, &lim) in limits.iter().enumerate() {
+        assert_eq!(stopped[b].num_generated_tokens, lim);
+        assert!(stopped[b].stopped_on_eos);
+    }
+    assert_eq!(stopped[0].token_ids, s1.token_ids[..2]);
+    assert_eq!(stopped[1].token_ids, s2.token_ids[..5]);
+    assert_eq!(stopped[2].token_ids, s3.token_ids[..3]);
+}

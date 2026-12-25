@@ -18,6 +18,7 @@ import ast
 import atexit
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import queue
 import re
@@ -230,48 +231,202 @@ def has_meta_leak(text: str) -> str | None:
     return None
 
 
+def _expr_has_verify_call(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in _SYMPY_VERIFY_ATTRS:
+                return True
+            if isinstance(sub.func, ast.Name) and sub.func.id in _SYMPY_VERIFY_ATTRS:
+                return True
+    return False
+
+
+def _expr_uses_names(node: ast.AST, names: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in names:
+            return True
+    return False
+
+
+def _expr_is_pure_literal_or_const_compare(node: ast.AST) -> bool:
+    """Return True if node contains only literals/constants/boolops/compares/unary/binops (no Names or Calls)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
+            return False
+    return True
+
+
+def _collect_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name):
+            names.append(sub.id)
+    return names
+
+
 def check_verify_solution_uses_sympy(code: str) -> tuple[bool, str]:
-    """Ensure a `sympy_verify_solution` script actually performs SymPy work
-    rather than hardcoding `result = True` / `result = False`."""
+    """Ensure a verification script actually performs SymPy work that flows into `result`
+    rather than hardcoding `result = True`/`False` or doing unused dummy SymPy calls."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
         return False, f"syntax_error: {exc.msg}"
 
-    # Reject trivial constant assignment to `result`
+    # Reject top-level unconditional constant bool or pure-literal assignment to `result`
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "result":
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
                         return False, "hardcoded_bool_result"
+                    if _expr_is_pure_literal_or_const_compare(node.value) and not (
+                        isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)
+                    ):
+                        # Allow `result = 0` as loop initializer for verify_step, reject `result = (1 == 1)`
+                        return False, "hardcoded_literal_result"
 
-    used_sympy = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _SYMPY_VERIFY_ATTRS:
-                used_sympy = True
-                break
-            if isinstance(node.func, ast.Name) and node.func.id in _SYMPY_VERIFY_ATTRS:
-                used_sympy = True
-                break
-        elif isinstance(node, ast.Compare):
-            # Equality checks combined with SymPy imports are fine if we also saw a call
-            pass
-
-    if not used_sympy:
+    used_verify_call = _expr_has_verify_call(tree)
+    if not used_verify_call:
         return False, "no_sympy_verification_call"
+
+    # Forward dataflow check: ensure at least one SymPy-derived value or SymPy-guarded
+    # branch contributes to `result`.
+    sympy_tainted: set[str] = set()
+    result_depends_on_sympy = False
+
+    def _is_sympy_expr(expr: ast.AST) -> bool:
+        if _expr_has_verify_call(expr) or _expr_uses_names(expr, sympy_tainted):
+            return True
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "sp":
+                return True
+        return False
+
+    def _walk_stmts(stmts: list[ast.stmt], in_sympy_branch: bool) -> None:
+        nonlocal result_depends_on_sympy
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign):
+                val_tainted = _is_sympy_expr(stmt.value)
+                for tgt in stmt.targets:
+                    for name in _collect_assigned_names(tgt):
+                        if name == "result":
+                            if val_tainted or in_sympy_branch:
+                                result_depends_on_sympy = True
+                        elif val_tainted or in_sympy_branch:
+                            sympy_tainted.add(name)
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                val_tainted = _is_sympy_expr(stmt.value)
+                for name in _collect_assigned_names(stmt.target):
+                    if name == "result":
+                        if val_tainted or in_sympy_branch:
+                            result_depends_on_sympy = True
+                    elif val_tainted or in_sympy_branch:
+                        sympy_tainted.add(name)
+            elif isinstance(stmt, ast.AugAssign):
+                val_tainted = _is_sympy_expr(stmt.value)
+                for name in _collect_assigned_names(stmt.target):
+                    if name == "result" and (val_tainted or in_sympy_branch):
+                        result_depends_on_sympy = True
+                    elif val_tainted or in_sympy_branch:
+                        sympy_tainted.add(name)
+            elif isinstance(stmt, ast.Expr):
+                # Propagate taint through in-place container mutations like `lst.append(val)` inside a SymPy branch
+                if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute):
+                    if in_sympy_branch or _is_sympy_expr(stmt.value):
+                        for name in _collect_assigned_names(stmt.value.func.value):
+                            sympy_tainted.add(name)
+            elif isinstance(stmt, ast.If):
+                branch_tainted = in_sympy_branch or _is_sympy_expr(stmt.test)
+                _walk_stmts(stmt.body, branch_tainted)
+                _walk_stmts(stmt.orelse, branch_tainted)
+            elif isinstance(stmt, ast.For):
+                iter_tainted = in_sympy_branch or _is_sympy_expr(stmt.iter)
+                if iter_tainted:
+                    for name in _collect_assigned_names(stmt.target):
+                        sympy_tainted.add(name)
+                _walk_stmts(stmt.body, iter_tainted)
+                _walk_stmts(stmt.orelse, iter_tainted)
+            elif isinstance(stmt, ast.While):
+                cond_tainted = in_sympy_branch or _is_sympy_expr(stmt.test)
+                _walk_stmts(stmt.body, cond_tainted)
+                _walk_stmts(stmt.orelse, cond_tainted)
+            elif isinstance(stmt, ast.Try):
+                _walk_stmts(stmt.body, in_sympy_branch)
+                for h in stmt.handlers:
+                    _walk_stmts(h.body, in_sympy_branch)
+                _walk_stmts(stmt.orelse, in_sympy_branch)
+                _walk_stmts(stmt.finalbody, in_sympy_branch)
+            elif isinstance(stmt, ast.With):
+                _walk_stmts(stmt.body, in_sympy_branch)
+            elif isinstance(stmt, ast.FunctionDef):
+                # If a helper function uses SymPy, mark its name tainted
+                if _is_sympy_expr(stmt):
+                    sympy_tainted.add(stmt.name)
+
+    _walk_stmts(tree.body, in_sympy_branch=False)
+    if not result_depends_on_sympy:
+        return False, "result_independent_of_sympy"
     return True, "ok"
 
 
+def _strip_symbol_assumptions(val: Any, sp: Any) -> Any:
+    """Canonicalize sp.Symbol assumptions (e.g. Symbol('x', real=True) -> Symbol('x'))
+    so equivalent expressions with different assumptions compare equal."""
+    if isinstance(val, (bool, int, float, complex, str, bytes, type(None))):
+        return val
+    if isinstance(val, dict):
+        return {_strip_symbol_assumptions(k, sp): _strip_symbol_assumptions(v, sp) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_strip_symbol_assumptions(x, sp) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_strip_symbol_assumptions(x, sp) for x in val)
+    if isinstance(val, (set, frozenset)):
+        return type(val)(_strip_symbol_assumptions(x, sp) for x in val)
+    if hasattr(sp, "MatrixBase") and isinstance(val, sp.MatrixBase):
+        try:
+            return val.applyfunc(lambda el: _strip_symbol_assumptions(el, sp))
+        except Exception:  # noqa: BLE001
+            return val
+    if hasattr(sp, "Basic") and isinstance(val, sp.Basic):
+        try:
+            syms = [s for s in val.atoms(sp.Symbol) if type(s) is sp.Symbol and s.assumptions0]
+            if syms:
+                return val.subs({s: sp.Symbol(s.name) for s in syms})
+        except Exception:  # noqa: BLE001
+            pass
+    return val
+
+
+def _is_tuple_like(val: Any, sp: Any) -> bool:
+    if isinstance(val, (tuple, list)):
+        return True
+    if hasattr(sp, "Tuple") and isinstance(val, sp.Tuple):
+        return True
+    return False
+
+
+def _is_set_like(val: Any, sp: Any) -> bool:
+    if isinstance(val, (set, frozenset)):
+        return True
+    if hasattr(sp, "FiniteSet") and isinstance(val, sp.FiniteSet):
+        return True
+    return False
+
+
+def _is_scalar_expr(val: Any, sp: Any) -> bool:
+    if isinstance(val, bool) or (hasattr(sp, "logic") and isinstance(val, sp.logic.boolalg.BooleanAtom)):
+        return False
+    if isinstance(val, (int, float, complex)):
+        return True
+    if hasattr(sp, "Expr") and isinstance(val, sp.Expr):
+        return True
+    return False
+
+
 def _canonical_set_items(val: Any, sp: Any) -> list[Any]:
-    if isinstance(val, (list, tuple, set, frozenset)):
-        items = list(val)
-    elif hasattr(sp, "FiniteSet") and isinstance(val, sp.FiniteSet):
-        items = list(val)
-    else:
-        items = [val]
-    return items
+    if _is_tuple_like(val, sp) or _is_set_like(val, sp):
+        return list(val)
+    return [val]
 
 
 def _sets_equiv(res: Any, exp: Any, sp: Any) -> bool:
@@ -297,12 +452,126 @@ def _sets_equiv(res: Any, exp: Any, sp: Any) -> bool:
         return False
 
 
+def _numeric_close(rv: complex, ev: complex, rtol: float = 1e-6, atol: float = 1e-8) -> bool:
+    if not (math.isfinite(rv.real) and math.isfinite(rv.imag) and math.isfinite(ev.real) and math.isfinite(ev.imag)):
+        return False
+    return abs(rv - ev) <= max(atol, rtol * max(1.0, abs(rv), abs(ev)))
+
+
+def _numeric_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    """Numeric equivalence check for constant expressions (including Float vs Rational)
+    and multi-point deterministic probing for symbolic expressions with identical free symbols."""
+    try:
+        r_expr = sp.sympify(res)
+        e_expr = sp.sympify(exp)
+    except Exception:  # noqa: BLE001
+        return False
+
+    if not (hasattr(r_expr, "free_symbols") and hasattr(e_expr, "free_symbols")):
+        return False
+
+    r_syms = sorted(r_expr.free_symbols, key=lambda s: str(s))
+    e_syms = sorted(e_expr.free_symbols, key=lambda s: str(s))
+
+    # Constant expressions (no free symbols)
+    if not r_syms and not e_syms:
+        try:
+            rv = complex(sp.N(r_expr, 30))
+            ev = complex(sp.N(e_expr, 30))
+            return _numeric_close(rv, ev)
+        except Exception:  # noqa: BLE001
+            return False
+
+    # Symbolic expressions with identical free symbol names: multi-point probing
+    if [str(s) for s in r_syms] != [str(s) for s in e_syms]:
+        return False
+
+    # Deterministic non-integer positive test points avoiding 0, 1, and common poles
+    probe_grid = [
+        (1.37, 2.19, 3.41, 4.73, 5.89, 1.63, 2.83),
+        (2.11, 3.53, 1.79, 5.21, 2.47, 4.13, 3.17),
+        (3.29, 1.43, 4.67, 2.31, 1.91, 5.47, 2.09),
+        (4.51, 2.77, 1.57, 3.89, 4.19, 2.63, 5.03),
+        (5.13, 4.07, 2.93, 1.83, 3.61, 1.29, 4.37),
+    ]
+    valid_points = 0
+    for row in probe_grid:
+        r_subs = {sym: sp.Float(row[i % len(row)]) for i, sym in enumerate(r_syms)}
+        e_subs = {sym: sp.Float(row[i % len(row)]) for i, sym in enumerate(e_syms)}
+        try:
+            rv = complex(sp.N(r_expr.subs(r_subs), 20))
+            ev = complex(sp.N(e_expr.subs(e_subs), 20))
+        except Exception:  # noqa: BLE001
+            continue
+        if not (math.isfinite(rv.real) and math.isfinite(rv.imag) and math.isfinite(ev.real) and math.isfinite(ev.imag)):
+            continue
+        valid_points += 1
+        if not _numeric_close(rv, ev):
+            return False
+    return valid_points >= 3
+
+
+def _dict_vs_container_equiv(d: dict[Any, Any], other: Any, sp: Any) -> bool:
+    """Handle common SymPy solve/linsolve/nonlinsolve representation equivalences:
+    1) Symbol-keyed dict `{u: a, v: b}` vs ordered tuple/list `(a, b)` (sorted by symbol name)
+    2) Value-keyed dict `{x1: y1, x2: y2}` vs list/set of 2-tuples `[(x1, y1), (x2, y2)]`
+    """
+    if not _is_tuple_like(other, sp) and not _is_set_like(other, sp):
+        return False
+    items = list(other)
+
+    # Case 1: Symbol-keyed dict `{u: -2/5, v: 34/5}` vs tuple/list `(-2/5, 34/5)`
+    if _is_tuple_like(other, sp) and len(d) == len(items) and d:
+        if all(hasattr(sp, "Symbol") and isinstance(k, sp.Symbol) for k in d.keys()):
+            if not any(isinstance(it, dict) for it in items):
+                ordered_vals = [d[k] for k in sorted(d.keys(), key=lambda s: str(s))]
+                if all(_expr_equiv(a, b, sp) for a, b in zip(ordered_vals, items)):
+                    return True
+
+    # Case 2: Value-keyed dict `{x1: y1, x2: y2}` vs collection of 2-tuples `[(x1, y1), (x2, y2)]`
+    if len(d) == len(items) and d:
+        if all(_is_tuple_like(it, sp) and len(it) == 2 for it in items):
+            d_pairs = [(k, v) for k, v in d.items()]
+            o_pairs = [(it[0], it[1]) for it in items]
+            if _sets_equiv(d_pairs, o_pairs, sp):
+                return True
+
+    return False
+
+
+def _list_of_dicts_vs_tuples_equiv(dicts_list: list[dict[Any, Any]], other: Any, sp: Any) -> bool:
+    """Compare `[{'x': 1, 'y': 2}, ...]` against `[(1, 2), ...]` or `FiniteSet(Tuple(1, 2), ...)`."""
+    if not dicts_list or not all(isinstance(d, dict) for d in dicts_list):
+        return False
+    if not (_is_tuple_like(other, sp) or _is_set_like(other, sp)):
+        return False
+    other_items = list(other)
+    if len(dicts_list) != len(other_items):
+        return False
+    if not all(_is_tuple_like(it, sp) for it in other_items):
+        return False
+    keys = sorted(dicts_list[0].keys(), key=lambda s: str(s))
+    if not all(sorted(d.keys(), key=lambda s: str(s)) == keys for d in dicts_list):
+        return False
+    dict_tuples = [tuple(d[k] for k in keys) for d in dicts_list]
+    other_tuples = [tuple(it) for it in other_items]
+    return _sets_equiv(dict_tuples, other_tuples, sp)
+
+
 def _expr_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    res = _strip_symbol_assumptions(res, sp)
+    exp = _strip_symbol_assumptions(exp, sp)
+
     # Handle exact booleans cleanly (True == 1 in Python, so guard!)
-    if isinstance(res, bool) or isinstance(exp, bool):
-        return type(res) is type(exp) and res == exp
+    is_res_bool = isinstance(res, bool) or (hasattr(sp, "logic") and isinstance(res, sp.logic.boolalg.BooleanAtom))
+    is_exp_bool = isinstance(exp, bool) or (hasattr(sp, "logic") and isinstance(exp, sp.logic.boolalg.BooleanAtom))
+    if is_res_bool or is_exp_bool:
+        return is_res_bool and is_exp_bool and bool(res) == bool(exp)
+    if res is None or exp is None:
+        return res is None and exp is None
     if res == exp:
         return True
+
     # Matrices
     if hasattr(sp, "MatrixBase") and isinstance(res, sp.MatrixBase) and isinstance(exp, sp.MatrixBase):
         if res.shape != exp.shape:
@@ -311,47 +580,91 @@ def _expr_equiv(res: Any, exp: Any, sp: Any) -> bool:
             return all(_expr_equiv(res[i, j], exp[i, j], sp) for i in range(res.rows) for j in range(res.cols))
         except Exception:  # noqa: BLE001
             return False
-    # Tuples / lists
-    if isinstance(res, (tuple, list)) and isinstance(exp, (tuple, list)):
+
+    # Unwrap single-element FiniteSet(Tuple(...)) / [elem] / (elem,) vs non-container or Tuple
+    if _is_set_like(res, sp) and len(res) == 1 and not _is_set_like(exp, sp):
+        single = next(iter(res))
+        if _expr_equiv(single, exp, sp):
+            return True
+    if _is_set_like(exp, sp) and len(exp) == 1 and not _is_set_like(res, sp):
+        single = next(iter(exp))
+        if _expr_equiv(res, single, sp):
+            return True
+    if _is_tuple_like(res, sp) and len(res) == 1 and not (_is_tuple_like(exp, sp) or _is_set_like(exp, sp)):
+        return _expr_equiv(res[0], exp, sp)
+    if _is_tuple_like(exp, sp) and len(exp) == 1 and not (_is_tuple_like(res, sp) or _is_set_like(res, sp)):
+        return _expr_equiv(res, exp[0], sp)
+
+    # Tuples / lists / sp.Tuple
+    if _is_tuple_like(res, sp) and _is_tuple_like(exp, sp):
         if len(res) != len(exp):
             return False
-        return all(_expr_equiv(a, b, sp) for a, b in zip(res, exp))
-    # Dicts
+        if all(_expr_equiv(a, b, sp) for a, b in zip(res, exp)):
+            return True
+        # Also allow list-of-dicts vs list-of-tuples
+        if all(isinstance(d, dict) for d in res) and _list_of_dicts_vs_tuples_equiv(list(res), exp, sp):
+            return True
+        if all(isinstance(d, dict) for d in exp) and _list_of_dicts_vs_tuples_equiv(list(exp), res, sp):
+            return True
+        return False
+
+    # FiniteSet / set vs FiniteSet / set OR vs list/tuple (e.g. solveset vs solve)
+    if _is_set_like(res, sp) and (_is_set_like(exp, sp) or _is_tuple_like(exp, sp)):
+        if _is_tuple_like(exp, sp) and all(isinstance(d, dict) for d in exp):
+            if _list_of_dicts_vs_tuples_equiv(list(exp), res, sp):
+                return True
+        return _sets_equiv(res, exp, sp)
+    if _is_set_like(exp, sp) and _is_tuple_like(res, sp):
+        if all(isinstance(d, dict) for d in res):
+            if _list_of_dicts_vs_tuples_equiv(list(res), exp, sp):
+                return True
+        return _sets_equiv(res, exp, sp)
+
+    # Dicts (dict vs dict, or dict vs tuple/list-of-tuples)
     if isinstance(res, dict) and isinstance(exp, dict):
         return _dicts_equiv(res, exp, sp)
-    # Unwrap single-element list/tuple/FiniteSet vs scalar (e.g. [5] vs 5)
-    if hasattr(sp, "FiniteSet"):
-        if isinstance(res, sp.FiniteSet) and len(res) == 1 and not isinstance(exp, (list, tuple, set, sp.Set)):
-            return _expr_equiv(next(iter(res)), exp, sp)
-        if isinstance(exp, sp.FiniteSet) and len(exp) == 1 and not isinstance(res, (list, tuple, set, sp.Set)):
-            return _expr_equiv(res, next(iter(exp)), sp)
-    if isinstance(res, (list, tuple)) and len(res) == 1 and not isinstance(exp, (list, tuple, set)):
-        return _expr_equiv(res[0], exp, sp)
-    if isinstance(exp, (list, tuple)) and len(exp) == 1 and not isinstance(res, (list, tuple, set)):
-        return _expr_equiv(res, exp[0], sp)
+    if isinstance(res, dict) and (_is_tuple_like(exp, sp) or _is_set_like(exp, sp)):
+        return _dict_vs_container_equiv(res, exp, sp)
+    if isinstance(exp, dict) and (_is_tuple_like(res, sp) or _is_set_like(res, sp)):
+        return _dict_vs_container_equiv(exp, res, sp)
+
     # SymPy Equality vs Equality OR Equality vs RHS expression (common in ODE/solve)
     if hasattr(sp, "Equality"):
         if isinstance(res, sp.Equality) and isinstance(exp, sp.Equality):
             try:
-                return bool(sp.simplify(res.lhs - exp.lhs) == 0 and sp.simplify(res.rhs - exp.rhs) == 0)
+                return _expr_equiv(res.lhs, exp.lhs, sp) and _expr_equiv(res.rhs, exp.rhs, sp)
             except Exception:  # noqa: BLE001
                 return str(res) == str(exp)
         if isinstance(res, sp.Equality) and not isinstance(exp, sp.Equality):
             return _expr_equiv(res.rhs, exp, sp)
         if isinstance(exp, sp.Equality) and not isinstance(res, sp.Equality):
             return _expr_equiv(res, exp.rhs, sp)
-    # SymPy expressions
-    try:
-        diff = sp.simplify(res - exp)
-        if diff == 0:
+
+    # SymPy expressions: layered symbolic + numeric equivalence
+    if _is_scalar_expr(res, sp) and _is_scalar_expr(exp, sp):
+        try:
+            diff = res - exp
+            if diff == 0:
+                return True
+            if sp.simplify(diff) == 0:
+                return True
+        except Exception:  # noqa: BLE001
+            diff = None
+        try:
+            if hasattr(res, "equals") and res.equals(exp) is True:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        if diff is not None:
+            for fn in (sp.trigsimp, sp.radsimp, sp.cancel, lambda e: sp.expand_log(e, force=True)):
+                try:
+                    if fn(diff) == 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        if _numeric_equiv(res, exp, sp):
             return True
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        if hasattr(res, "equals") and res.equals(exp) is True:
-            return True
-    except Exception:  # noqa: BLE001
-        pass
+
     try:
         return str(sp.simplify(res)) == str(sp.simplify(exp))
     except Exception:  # noqa: BLE001
@@ -359,11 +672,15 @@ def _expr_equiv(res: Any, exp: Any, sp: Any) -> bool:
 
 
 def _dicts_equiv(res: Any, exp: Any, sp: Any) -> bool:
-    if isinstance(res, (list, tuple)) and len(res) == 1 and isinstance(res[0], dict):
+    if _is_tuple_like(res, sp) and len(res) == 1 and isinstance(res[0], dict):
         res = res[0]
-    if isinstance(exp, (list, tuple)) and len(exp) == 1 and isinstance(exp[0], dict):
+    if _is_tuple_like(exp, sp) and len(exp) == 1 and isinstance(exp[0], dict):
         exp = exp[0]
     if not isinstance(res, dict) or not isinstance(exp, dict):
+        if isinstance(res, dict) and (_is_tuple_like(exp, sp) or _is_set_like(exp, sp)):
+            return _dict_vs_container_equiv(res, exp, sp)
+        if isinstance(exp, dict) and (_is_tuple_like(res, sp) or _is_set_like(res, sp)):
+            return _dict_vs_container_equiv(exp, res, sp)
         return False
     if len(res) != len(exp):
         return False
@@ -373,12 +690,7 @@ def _dicts_equiv(res: Any, exp: Any, sp: Any) -> bool:
         for ek, ev in exp.items():
             if ek in used_keys:
                 continue
-            key_ok = (rk == ek) or (str(rk) == str(ek))
-            if not key_ok:
-                try:
-                    key_ok = bool(sp.simplify(rk - ek) == 0)
-                except Exception:  # noqa: BLE001
-                    key_ok = False
+            key_ok = (rk == ek) or (str(rk) == str(ek)) or _expr_equiv(rk, ek, sp)
             if key_ok and _expr_equiv(rv, ev, sp):
                 used_keys.add(ek)
                 found = True
@@ -388,8 +700,69 @@ def _dicts_equiv(res: Any, exp: Any, sp: Any) -> bool:
     return True
 
 
+def _ode_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    """Compare ODE solutions, allowing equivalent integration-constant parameterizations
+    (e.g. C1*exp(2*x) vs 3*C1*exp(2*x), or C1/C2 swapping)."""
+    r = _strip_symbol_assumptions(res, sp)
+    e = _strip_symbol_assumptions(exp, sp)
+    if str(r) == str(e) or _expr_equiv(r, e, sp):
+        return True
+
+    # Unwrap Eq(y(x), rhs)
+    if hasattr(sp, "Equality"):
+        if isinstance(r, sp.Equality):
+            r = r.rhs
+        if isinstance(e, sp.Equality):
+            e = e.rhs
+    if not (_is_scalar_expr(r, sp) and _is_scalar_expr(e, sp)):
+        return False
+
+    try:
+        r_expr = sp.sympify(r)
+        e_expr = sp.sympify(e)
+        r_consts = sorted([s for s in r_expr.free_symbols if re.fullmatch(r"C\d+", s.name)], key=lambda s: s.name)
+        e_consts = sorted([s for s in e_expr.free_symbols if re.fullmatch(r"C\d+", s.name)], key=lambda s: s.name)
+        if not r_consts or len(r_consts) != len(e_consts):
+            return False
+
+        # Independent variable(s)
+        indep = [s for s in (r_expr.free_symbols | e_expr.free_symbols) if not re.fullmatch(r"C\d+", s.name)]
+
+        # 1-constant affine family: r = r_p + C1 * r_h, e = e_p + C1 * e_h
+        if len(r_consts) == 1:
+            rc, ec = r_consts[0], e_consts[0]
+            r_h = sp.diff(r_expr, rc)
+            e_h = sp.diff(e_expr, ec)
+            if sp.diff(r_h, rc) == 0 and sp.diff(e_h, ec) == 0 and r_h != 0 and e_h != 0:
+                ratio = sp.simplify(r_h / e_h)
+                if all(sp.simplify(sp.diff(ratio, v)) == 0 for v in indep):
+                    r_p = r_expr.subs(rc, 0)
+                    e_p = e_expr.subs(ec, 0)
+                    p_diff = sp.simplify(r_p - e_p)
+                    if p_diff == 0:
+                        return True
+                    p_ratio = sp.simplify(p_diff / e_h)
+                    if all(sp.simplify(sp.diff(p_ratio, v)) == 0 for v in indep):
+                        return True
+
+        # 2-constant check: allow swapping C1 <-> C2 (and/or sign flip)
+        if len(r_consts) == 2:
+            c1, c2 = r_consts[0], r_consts[1]
+            e1, e2 = e_consts[0], e_consts[1]
+            for s1 in (1, -1):
+                for s2 in (1, -1):
+                    for map_pair in ({c1: s1 * e1, c2: s2 * e2}, {c1: s1 * e2, c2: s2 * e1}):
+                        if _expr_equiv(r_expr.subs(map_pair, simultaneous=True), e_expr, sp):
+                            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _ineq_equiv(res: Any, exp: Any, sp: Any) -> bool:
     """Compare SymPy inequality solutions (Set, Interval, Union, Relational, Boolean)."""
+    res = _strip_symbol_assumptions(res, sp)
+    exp = _strip_symbol_assumptions(exp, sp)
     if res == exp:
         return True
     try:
@@ -427,10 +800,108 @@ def _eval_mode_match(res: Any, exp: Any, eval_mode: str, sp: Any) -> bool:
     if eval_mode == "ineq_eq":
         return _ineq_equiv(res, exp, sp)
     if eval_mode == "ode_eq":
-        return (str(res) == str(exp)) or _expr_equiv(res, exp, sp)
+        return _ode_equiv(res, exp, sp)
     if eval_mode == "exact":
-        return str(res).strip() == str(exp).strip() or res == exp
+        is_r_bool = isinstance(res, bool) or (hasattr(sp, "logic") and isinstance(res, sp.logic.boolalg.BooleanAtom))
+        is_e_bool = isinstance(exp, bool) or (hasattr(sp, "logic") and isinstance(exp, sp.logic.boolalg.BooleanAtom))
+        if is_r_bool != is_e_bool:
+            return False
+        if str(res).strip() == str(exp).strip() or res == exp:
+            return True
+        # For non-primitive SymPy containers/expressions labeled `exact`, allow symbolic equivalence
+        if not isinstance(exp, (int, str, bool)):
+            return _expr_equiv(res, exp, sp)
+        return False
     return _expr_equiv(res, exp, sp)
+
+
+_PY_BUILTINS = {
+    "True", "False", "None", "set", "dict", "list", "tuple", "frozenset",
+    "complex", "float", "int", "str", "bool", "abs", "min", "max", "sum",
+}
+
+
+def _eval_expected_repr(expected_repr: str, model_ns: dict[str, Any], base_sp_vars: dict[str, Any], base_syms: dict[str, Any], sp: Any) -> Any:
+    """Safely evaluate `expected_repr` in an isolated SymPy namespace so model variables
+    (e.g. `E = 5`, `I = 2`, `x = 10`) can NEVER shadow SymPy constants or ground-truth symbols."""
+    eval_ns: dict[str, Any] = dict(base_sp_vars)
+    eval_ns.update(base_syms)
+    eval_ns["sp"] = sp
+    eval_ns["sympy"] = sp
+
+    # Only import user-defined sp.Function subclasses from model_ns when not shadowing SymPy
+    for k_name, v_val in model_ns.items():
+        if k_name.startswith("__") or k_name == "result" or k_name in base_sp_vars:
+            continue
+        if isinstance(v_val, type) and issubclass(v_val, sp.Function):
+            eval_ns[k_name] = v_val
+
+    # Populate any remaining undefined identifiers in expected_repr as sp.Function or sp.Symbol
+    try:
+        tree = ast.parse(expected_repr, mode="eval")
+        called_names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                called_names.add(node.func.id)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id not in eval_ns and node.id not in _PY_BUILTINS:
+                if node.id in called_names:
+                    eval_ns[node.id] = sp.Function(node.id)
+                else:
+                    eval_ns[node.id] = sp.Symbol(node.id)
+    except SyntaxError:
+        pass
+
+    return eval(expected_repr, eval_ns)  # noqa: S307
+
+
+def _type_bucket(val: Any, sp: Any) -> str:
+    if val is None:
+        return "none"
+    if isinstance(val, bool) or (hasattr(sp, "logic") and isinstance(val, sp.logic.boolalg.BooleanAtom)):
+        return "bool"
+    if hasattr(sp, "MatrixBase") and isinstance(val, sp.MatrixBase):
+        return f"matrix:{val.shape}"
+    if isinstance(val, dict):
+        return "dict"
+    if hasattr(sp, "Set") and isinstance(val, sp.Set) and not isinstance(val, sp.FiniteSet):
+        return "set_interval"
+    if _is_set_like(val, sp) or _is_tuple_like(val, sp):
+        return "collection"
+    if hasattr(sp, "Equality") and isinstance(val, sp.Equality):
+        return "scalar"
+    if _is_scalar_expr(val, sp):
+        return "scalar"
+    return type(val).__name__
+
+
+def _classify_mismatch_verdict(res: Any, exp: Any, eval_mode: str, sp: Any) -> tuple[str, str]:
+    """Distinguish unambiguous math errors (`DEFINITE_FAIL`) from format/container
+    mismatches (`AMBIGUOUS`) so offline DPO never trains on false negatives."""
+    if res is None:
+        return "DEFINITE_FAIL", "returned_none"
+    if eval_mode == "bool_eq" or (eval_mode == "exact" and isinstance(exp, (int, str, bool))):
+        return "DEFINITE_FAIL", f"{eval_mode}_mismatch"
+
+    rb = _type_bucket(res, sp)
+    eb = _type_bucket(exp, sp)
+    if rb == eb:
+        return "DEFINITE_FAIL", f"value_mismatch:{rb}"
+    # Unwrapping single-element collection vs scalar is already handled in _expr_equiv;
+    # empty collection [] vs non-empty scalar/collection is a definite miss
+    if rb == "collection" and len(list(res)) == 0:
+        return "DEFINITE_FAIL", "empty_collection"
+    return "AMBIGUOUS", f"type_mismatch:{rb}_vs_{eb}"
+
+
+def _build_base_syms(sp: Any) -> dict[str, Any]:
+    return {
+        name: sp.Symbol(name)
+        for name in (
+            "x", "y", "z", "t", "n", "k", "a", "b", "c", "d",
+            "m", "p", "q", "r", "s", "u", "v", "w", "C1", "C2", "C3",
+        )
+    }
 
 
 def _eval_worker(
@@ -445,39 +916,36 @@ def _eval_worker(
         ns: dict[str, Any] = {}
         exec(code, ns)  # noqa: S102
         if "result" not in ns:
-            conn.send({"exec_ok": False, "match": False, "error": "missing_result", "result_repr": None})
+            conn.send({
+                "exec_ok": False,
+                "match": False,
+                "error": "missing_result",
+                "result_repr": None,
+                "verdict": "DEFINITE_FAIL",
+                "verdict_reason": "missing_result",
+            })
             return
 
         res = ns["result"]
         res_repr = repr(res)
 
         if expected_repr is None:
-            conn.send({"exec_ok": True, "match": True, "error": None, "result_repr": res_repr})
+            conn.send({
+                "exec_ok": True,
+                "match": True,
+                "error": None,
+                "result_repr": res_repr,
+                "verdict": "PASS",
+                "verdict_reason": "exec_only_ok",
+            })
             return
 
-        base_eval_ns: dict[str, Any] = dict(vars(sp))
-        base_eval_ns.update(
-            {
-                "x": sp.Symbol("x"),
-                "y": sp.Symbol("y"),
-                "z": sp.Symbol("z"),
-                "t": sp.Symbol("t"),
-                "n": sp.Symbol("n"),
-                "k": sp.Symbol("k"),
-                "a": sp.Symbol("a"),
-                "b": sp.Symbol("b"),
-                "c": sp.Symbol("c"),
-                "C1": sp.Symbol("C1"),
-                "C2": sp.Symbol("C2"),
-            }
-        )
-        # Allow user-defined symbols/functions from executed code (e.g. f = sp.Function('f'))
-        for k_name, v_val in ns.items():
-            if not k_name.startswith("__") and k_name != "result":
-                base_eval_ns[k_name] = v_val
-
-        exp = eval(expected_repr, base_eval_ns)  # noqa: S307
+        exp = _eval_expected_repr(expected_repr, ns, dict(vars(sp)), _build_base_syms(sp), sp)
         ok = _eval_mode_match(res, exp, eval_mode, sp)
+        if ok:
+            verdict, v_reason = "PASS", "verified_match"
+        else:
+            verdict, v_reason = _classify_mismatch_verdict(res, exp, eval_mode, sp)
 
         conn.send(
             {
@@ -485,6 +953,8 @@ def _eval_worker(
                 "match": bool(ok),
                 "error": None if ok else f"mismatch: got={res_repr[:120]} exp={repr(exp)[:120]}",
                 "result_repr": res_repr,
+                "verdict": verdict,
+                "verdict_reason": v_reason,
             }
         )
     except Exception as exc:  # noqa: BLE001
@@ -494,6 +964,8 @@ def _eval_worker(
                 "match": False,
                 "error": f"{type(exc).__name__}: {exc}",
                 "result_repr": None,
+                "verdict": "DEFINITE_FAIL",
+                "verdict_reason": f"runtime_error:{type(exc).__name__}",
             }
         )
     finally:
@@ -505,19 +977,7 @@ def _persistent_worker_loop(req_conn: Any) -> None:
     import sympy as sp
 
     base_sp_vars = dict(vars(sp))
-    base_syms = {
-        "x": sp.Symbol("x"),
-        "y": sp.Symbol("y"),
-        "z": sp.Symbol("z"),
-        "t": sp.Symbol("t"),
-        "n": sp.Symbol("n"),
-        "k": sp.Symbol("k"),
-        "a": sp.Symbol("a"),
-        "b": sp.Symbol("b"),
-        "c": sp.Symbol("c"),
-        "C1": sp.Symbol("C1"),
-        "C2": sp.Symbol("C2"),
-    }
+    base_syms = _build_base_syms(sp)
 
     while True:
         try:
@@ -531,24 +991,36 @@ def _persistent_worker_loop(req_conn: Any) -> None:
             ns: dict[str, Any] = {}
             exec(code, ns)  # noqa: S102
             if "result" not in ns:
-                req_conn.send({"exec_ok": False, "match": False, "error": "missing_result", "result_repr": None})
+                req_conn.send({
+                    "exec_ok": False,
+                    "match": False,
+                    "error": "missing_result",
+                    "result_repr": None,
+                    "verdict": "DEFINITE_FAIL",
+                    "verdict_reason": "missing_result",
+                })
                 continue
 
             res = ns["result"]
             res_repr = repr(res)
 
             if expected_repr is None:
-                req_conn.send({"exec_ok": True, "match": True, "error": None, "result_repr": res_repr})
+                req_conn.send({
+                    "exec_ok": True,
+                    "match": True,
+                    "error": None,
+                    "result_repr": res_repr,
+                    "verdict": "PASS",
+                    "verdict_reason": "exec_only_ok",
+                })
                 continue
 
-            eval_ns: dict[str, Any] = dict(base_sp_vars)
-            eval_ns.update(base_syms)
-            for k_name, v_val in ns.items():
-                if not k_name.startswith("__") and k_name != "result":
-                    eval_ns[k_name] = v_val
-
-            exp = eval(expected_repr, eval_ns)  # noqa: S307
+            exp = _eval_expected_repr(expected_repr, ns, base_sp_vars, base_syms, sp)
             ok = _eval_mode_match(res, exp, eval_mode, sp)
+            if ok:
+                verdict, v_reason = "PASS", "verified_match"
+            else:
+                verdict, v_reason = _classify_mismatch_verdict(res, exp, eval_mode, sp)
 
             req_conn.send(
                 {
@@ -556,6 +1028,8 @@ def _persistent_worker_loop(req_conn: Any) -> None:
                     "match": bool(ok),
                     "error": None if ok else f"mismatch: got={res_repr[:120]} exp={repr(exp)[:120]}",
                     "result_repr": res_repr,
+                    "verdict": verdict,
+                    "verdict_reason": v_reason,
                 }
             )
         except Exception as exc:  # noqa: BLE001
@@ -565,6 +1039,8 @@ def _persistent_worker_loop(req_conn: Any) -> None:
                     "match": False,
                     "error": f"{type(exc).__name__}: {exc}",
                     "result_repr": None,
+                    "verdict": "DEFINITE_FAIL",
+                    "verdict_reason": f"runtime_error:{type(exc).__name__}",
                 }
             )
 
@@ -607,10 +1083,24 @@ class _WorkerSlot:
             if self.parent_conn.poll(timeout_s):
                 return self.parent_conn.recv()
             self.restart()
-            return {"exec_ok": False, "match": False, "error": f"timeout_{timeout_s}s", "result_repr": None}
+            return {
+                "exec_ok": False,
+                "match": False,
+                "error": f"timeout_{timeout_s}s",
+                "result_repr": None,
+                "verdict": "DEFINITE_FAIL",
+                "verdict_reason": f"timeout_{timeout_s}s",
+            }
         except Exception as exc:  # noqa: BLE001
             self.restart()
-            return {"exec_ok": False, "match": False, "error": f"worker_error:{exc}", "result_repr": None}
+            return {
+                "exec_ok": False,
+                "match": False,
+                "error": f"worker_error:{exc}",
+                "result_repr": None,
+                "verdict": "DEFINITE_FAIL",
+                "verdict_reason": "worker_error",
+            }
 
 
 class _SymPyWorkerPool:
@@ -667,21 +1157,30 @@ def verify_sympy_code(
     timeout_s: float = 3.0,
     require_sympy_verify: bool = False,
     forbid_caret: bool = True,
+    forbid_float_div: bool = False,
 ) -> dict[str, Any]:
-    """Verify a SymPy Python code snippet with AST checks and timeout-isolated execution."""
+    """Verify a SymPy Python code snippet with AST checks and timeout-isolated execution.
+
+    Returns a dict including `verdict` in {"PASS", "AMBIGUOUS", "DEFINITE_FAIL"} and
+    `verdict_reason` for zero-noise offline DPO pair filtering.
+    """
     cleaned = strip_markdown_fences(code)
     result: dict[str, Any] = {
         "syntax_ok": False,
         "caret_error": False,
+        "float_div_warning": False,
         "verify_anti_shortcut_ok": True,
         "exec_ok": False,
         "match": False,
         "error": None,
         "result_repr": None,
+        "verdict": "DEFINITE_FAIL",
+        "verdict_reason": "unverified",
     }
 
     if not cleaned:
         result["error"] = "empty_code"
+        result["verdict_reason"] = "empty_code"
         return result
 
     result["caret_error"] = has_caret_operator(cleaned)
@@ -693,13 +1192,17 @@ def verify_sympy_code(
         result["syntax_ok"] = True
     except SyntaxError as exc:
         result["error"] = f"SyntaxError: {exc.msg}"
+        result["verdict_reason"] = "syntax_error"
         return result
+
+    result["float_div_warning"] = has_bare_float_division(cleaned)
 
     if require_sympy_verify:
         anti_ok, anti_msg = check_verify_solution_uses_sympy(cleaned)
         result["verify_anti_shortcut_ok"] = anti_ok
         if not anti_ok:
             result["error"] = anti_msg
+            result["verdict_reason"] = f"anti_shortcut:{anti_msg}"
             return result
 
     payload = _get_pool().run(cleaned, expected_repr, eval_mode, timeout_s)
@@ -707,6 +1210,13 @@ def verify_sympy_code(
     if forbid_caret and result["caret_error"]:
         result["match"] = False
         result["error"] = f"caret_operator_used ({result['error']})"
+        result["verdict"] = "DEFINITE_FAIL"
+        result["verdict_reason"] = "caret_operator_used"
+    elif forbid_float_div and result["float_div_warning"]:
+        result["match"] = False
+        result["error"] = f"bare_float_division ({result['error']})"
+        result["verdict"] = "DEFINITE_FAIL"
+        result["verdict_reason"] = "bare_float_division"
     return result
 
 

@@ -17,7 +17,8 @@ pub use config::{
 pub use decoder::T5Gemma2Decoder;
 pub use encoder::{T5Gemma2Encoder, T5Gemma2TextEncoder};
 pub use generate::{
-    generate, generate_with_hook_and_stop, sample_next_token, GenerationConfig, GenerationOutput,
+    generate, generate_batch, generate_batch_with_hook_and_stop, generate_with_hook_and_stop,
+    sample_next_token, GenerationConfig, GenerationOutput,
 };
 pub use hooks::{ModelHook, NoopHook, OpEvent, OpKind, OpSummary, SummaryCollector};
 pub use kv_cache::{EncoderDecoderCache, LayerKvCache};

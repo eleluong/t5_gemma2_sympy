@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, D};
 use rand::distributions::WeightedIndex;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,195 @@ where
         decode_tok_per_sec,
         stopped_on_eos,
     })
+}
+
+/// Run batched autoregressive generation for multiple prompts (`batch_size >= 1`, text-only).
+///
+/// Encoder inputs are right-padded with `pad_token_id` and masked via `attention_mask`,
+/// so each sequence produces identical tokens to single-item `generate`.
+pub fn generate_batch(
+    model: &T5Gemma2ForConditionalGeneration,
+    batch_input_ids: &[&[u32]],
+    gen_cfg: &GenerationConfig,
+) -> anyhow::Result<Vec<GenerationOutput>> {
+    let mut hook = NoopHook;
+    generate_batch_with_hook_and_stop(model, batch_input_ids, gen_cfg, &mut hook, |_, _| false)
+}
+
+/// Run batched autoregressive generation with an optional profiling `ModelHook` and a per-item
+/// early-stop predicate `should_stop(batch_idx, &generated_tokens)`.
+pub fn generate_batch_with_hook_and_stop<H, F>(
+    model: &T5Gemma2ForConditionalGeneration,
+    batch_input_ids: &[&[u32]],
+    gen_cfg: &GenerationConfig,
+    hook: &mut H,
+    mut should_stop: F,
+) -> anyhow::Result<Vec<GenerationOutput>>
+where
+    H: ModelHook,
+    F: FnMut(usize, &[u32]) -> bool,
+{
+    let batch_size = batch_input_ids.len();
+    if batch_size == 0 {
+        return Ok(Vec::new());
+    }
+    if batch_size == 1 {
+        let out = generate_with_hook_and_stop(
+            model,
+            batch_input_ids[0],
+            None,
+            gen_cfg,
+            hook,
+            |ids| should_stop(0, ids),
+        )?;
+        return Ok(vec![out]);
+    }
+
+    let device = model.device();
+    let pad_id = model.config.resolved_pad_token_id();
+    let max_enc_len = batch_input_ids
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+
+    let mut enc_ids_flat = vec![pad_id; batch_size * max_enc_len];
+    let mut enc_mask = Vec::with_capacity(batch_size);
+    for (b, ids) in batch_input_ids.iter().enumerate() {
+        let row_start = b * max_enc_len;
+        enc_ids_flat[row_start..row_start + ids.len()].copy_from_slice(ids);
+        let mut mask_row = vec![0u32; max_enc_len];
+        for m in mask_row.iter_mut().take(ids.len()) {
+            *m = 1;
+        }
+        enc_mask.push(mask_row);
+    }
+
+    let enc_ids = Tensor::from_vec(enc_ids_flat, (batch_size, max_enc_len), device)?;
+    let t_enc = Instant::now();
+    let enc_hidden = model.encode_with_hook(&enc_ids, Some(&enc_mask), None, hook)?;
+    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+    let start_id = gen_cfg
+        .decoder_start_token_id
+        .unwrap_or_else(|| model.config.resolved_decoder_start_token_id());
+    let eos_ids = gen_cfg
+        .eos_token_ids
+        .clone()
+        .unwrap_or_else(|| model.config.resolved_eos_token_ids());
+
+    let mut cache = model.new_cache();
+    let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(gen_cfg.max_new_tokens); batch_size];
+    let mut finished = vec![false; batch_size];
+    let mut stopped_on_eos = vec![false; batch_size];
+    let mut finish_decode_ms = vec![0.0f64; batch_size];
+    let mut next_tokens = vec![start_id; batch_size];
+    let mut rngs: Vec<StdRng> = (0..batch_size)
+        .map(|i| StdRng::seed_from_u64(gen_cfg.seed.wrapping_add(i as u64)))
+        .collect();
+    let mut ttft_ms = 0.0;
+
+    let fast_greedy =
+        gen_cfg.temperature <= 0.0 && (gen_cfg.repetition_penalty - 1.0).abs() <= 1e-6;
+
+    let t_dec = Instant::now();
+    for step in 0..gen_cfg.max_new_tokens {
+        let dec_ids = Tensor::from_vec(next_tokens.clone(), (batch_size, 1), device)?;
+        let logits = model.decode_step_with_hook(
+            &dec_ids,
+            &enc_hidden,
+            None,
+            Some(&enc_mask),
+            Some(&mut cache),
+            true,
+            hook,
+        )?; // [B, 1, vocab]
+
+        let sampled: Vec<u32> = if fast_greedy {
+            logits
+                .squeeze(1)?
+                .to_dtype(DType::F32)?
+                .argmax(D::Minus1)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<u32>()?
+        } else {
+            let logits_2d = logits
+                .squeeze(1)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?;
+            let mut toks = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                if finished[b] {
+                    toks.push(pad_id);
+                } else {
+                    toks.push(sample_next_token(
+                        &logits_2d[b],
+                        &generated[b],
+                        gen_cfg,
+                        &mut rngs[b],
+                    )?);
+                }
+            }
+            toks
+        };
+
+        let step_elapsed_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        if step == 0 {
+            ttft_ms = encode_ms + step_elapsed_ms;
+        }
+
+        let mut all_done = true;
+        for b in 0..batch_size {
+            if finished[b] {
+                next_tokens[b] = pad_id;
+                continue;
+            }
+            let next_tok = sampled[b];
+            generated[b].push(next_tok);
+            if eos_ids.contains(&next_tok) || should_stop(b, &generated[b]) {
+                finished[b] = true;
+                stopped_on_eos[b] = true;
+                finish_decode_ms[b] = step_elapsed_ms;
+                next_tokens[b] = pad_id;
+            } else {
+                next_tokens[b] = next_tok;
+                all_done = false;
+            }
+        }
+        if all_done {
+            break;
+        }
+    }
+    let batch_decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    let mut outputs = Vec::with_capacity(batch_size);
+    for b in 0..batch_size {
+        let dec_ms = if finished[b] {
+            finish_decode_ms[b]
+        } else {
+            batch_decode_ms
+        };
+        let total_ms = encode_ms + dec_ms;
+        let num_gen = generated[b].len();
+        let decode_tok_per_sec = if dec_ms > 0.0 {
+            (num_gen as f64) / (dec_ms / 1000.0)
+        } else {
+            0.0
+        };
+        outputs.push(GenerationOutput {
+            num_generated_tokens: num_gen,
+            token_ids: std::mem::take(&mut generated[b]),
+            encode_ms,
+            ttft_ms,
+            decode_ms: dec_ms,
+            total_ms,
+            decode_tok_per_sec,
+            stopped_on_eos: stopped_on_eos[b],
+        });
+    }
+    Ok(outputs)
 }
 
 pub fn sample_next_token(
