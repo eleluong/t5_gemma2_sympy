@@ -98,6 +98,16 @@ where
     let mut stopped_on_eos = false;
     let mut ttft_ms = 0.0;
 
+    let fast_greedy =
+        gen_cfg.temperature <= 0.0 && (gen_cfg.repetition_penalty - 1.0).abs() <= 1e-6;
+    let fast_gpu_sample = !fast_greedy
+        && !device.is_cpu()
+        && gen_cfg.temperature > 0.0
+        && (gen_cfg.repetition_penalty - 1.0).abs() <= 1e-6;
+    if fast_gpu_sample {
+        let _ = device.set_seed(gen_cfg.seed);
+    }
+
     let t_dec = Instant::now();
     for step in 0..gen_cfg.max_new_tokens {
         let dec_ids = Tensor::from_vec(next_input.clone(), (1, next_input.len()), device)?;
@@ -110,14 +120,25 @@ where
             true,
             hook,
         )?; // [1, 1, vocab]
-        let logits_1d = logits
-            .squeeze(0)?
-            .squeeze(0)?
-            .to_device(&Device::Cpu)?
-            .to_dtype(DType::F32)?
-            .to_vec1::<f32>()?;
-
-        let next_tok = sample_next_token(&logits_1d, &generated, gen_cfg, &mut rng)?;
+        let next_tok = if fast_greedy {
+            logits
+                .squeeze(1)?
+                .to_dtype(DType::F32)?
+                .argmax(D::Minus1)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<u32>()?[0]
+        } else if fast_gpu_sample {
+            let logits_2d = logits.squeeze(1)?.to_dtype(DType::F32)?;
+            sample_batch_on_device(&logits_2d, gen_cfg)?[0]
+        } else {
+            let logits_1d = logits
+                .squeeze(0)?
+                .squeeze(0)?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()?;
+            sample_next_token(&logits_1d, &generated, gen_cfg, &mut rng)?
+        };
         if step == 0 {
             ttft_ms = encode_ms + t_dec.elapsed().as_secs_f64() * 1000.0;
         }
@@ -213,7 +234,7 @@ where
 
     let enc_ids = Tensor::from_vec(enc_ids_flat, (batch_size, max_enc_len), device)?;
     let t_enc = Instant::now();
-    let enc_hidden = model.encode_with_hook(&enc_ids, Some(&enc_mask), None, hook)?;
+    let mut enc_hidden = model.encode_with_hook(&enc_ids, Some(&enc_mask), None, hook)?;
     let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
     let start_id = gen_cfg
@@ -229,18 +250,27 @@ where
     let mut finished = vec![false; batch_size];
     let mut stopped_on_eos = vec![false; batch_size];
     let mut finish_decode_ms = vec![0.0f64; batch_size];
-    let mut next_tokens = vec![start_id; batch_size];
     let mut rngs: Vec<StdRng> = (0..batch_size)
         .map(|i| StdRng::seed_from_u64(gen_cfg.seed.wrapping_add(i as u64)))
         .collect();
     let mut ttft_ms = 0.0;
 
-    let fast_greedy =
-        gen_cfg.temperature <= 0.0 && (gen_cfg.repetition_penalty - 1.0).abs() <= 1e-6;
+    // Active-batch tracking: maps compact slot `0..cur_b` -> original batch index `0..batch_size`.
+    let mut active_orig: Vec<usize> = (0..batch_size).collect();
+    let mut local_finished = vec![false; batch_size];
+    let mut next_tokens = vec![start_id; batch_size];
+
+    let no_rep_penalty = (gen_cfg.repetition_penalty - 1.0).abs() <= 1e-6;
+    let fast_greedy = gen_cfg.temperature <= 0.0 && no_rep_penalty;
+    let fast_gpu_sample = !fast_greedy && !device.is_cpu() && gen_cfg.temperature > 0.0 && no_rep_penalty;
+    if fast_gpu_sample {
+        let _ = device.set_seed(gen_cfg.seed);
+    }
 
     let t_dec = Instant::now();
     for step in 0..gen_cfg.max_new_tokens {
-        let dec_ids = Tensor::from_vec(next_tokens.clone(), (batch_size, 1), device)?;
+        let cur_b = active_orig.len();
+        let dec_ids = Tensor::from_vec(next_tokens.clone(), (cur_b, 1), device)?;
         let logits = model.decode_step_with_hook(
             &dec_ids,
             &enc_hidden,
@@ -249,7 +279,7 @@ where
             Some(&mut cache),
             true,
             hook,
-        )?; // [B, 1, vocab]
+        )?; // [cur_b, 1, vocab]
 
         let sampled: Vec<u32> = if fast_greedy {
             logits
@@ -258,22 +288,26 @@ where
                 .argmax(D::Minus1)?
                 .to_device(&Device::Cpu)?
                 .to_vec1::<u32>()?
+        } else if fast_gpu_sample {
+            let logits_2d = logits.squeeze(1)?.to_dtype(DType::F32)?;
+            sample_batch_on_device(&logits_2d, gen_cfg)?
         } else {
             let logits_2d = logits
                 .squeeze(1)?
                 .to_device(&Device::Cpu)?
                 .to_dtype(DType::F32)?
                 .to_vec2::<f32>()?;
-            let mut toks = Vec::with_capacity(batch_size);
-            for b in 0..batch_size {
-                if finished[b] {
+            let mut toks = Vec::with_capacity(cur_b);
+            for local_i in 0..cur_b {
+                if local_finished[local_i] {
                     toks.push(pad_id);
                 } else {
+                    let orig_b = active_orig[local_i];
                     toks.push(sample_next_token(
-                        &logits_2d[b],
-                        &generated[b],
+                        &logits_2d[local_i],
+                        &generated[orig_b],
                         gen_cfg,
-                        &mut rngs[b],
+                        &mut rngs[orig_b],
                     )?);
                 }
             }
@@ -285,26 +319,56 @@ where
             ttft_ms = encode_ms + step_elapsed_ms;
         }
 
-        let mut all_done = true;
-        for b in 0..batch_size {
-            if finished[b] {
-                next_tokens[b] = pad_id;
+        let mut remaining_active = 0usize;
+        for local_i in 0..cur_b {
+            if local_finished[local_i] {
+                next_tokens[local_i] = pad_id;
                 continue;
             }
-            let next_tok = sampled[b];
-            generated[b].push(next_tok);
-            if eos_ids.contains(&next_tok) || should_stop(b, &generated[b]) {
-                finished[b] = true;
-                stopped_on_eos[b] = true;
-                finish_decode_ms[b] = step_elapsed_ms;
-                next_tokens[b] = pad_id;
+            let orig_b = active_orig[local_i];
+            let next_tok = sampled[local_i];
+            generated[orig_b].push(next_tok);
+            if eos_ids.contains(&next_tok) || should_stop(orig_b, &generated[orig_b]) {
+                finished[orig_b] = true;
+                local_finished[local_i] = true;
+                stopped_on_eos[orig_b] = true;
+                finish_decode_ms[orig_b] = step_elapsed_ms;
+                next_tokens[local_i] = pad_id;
             } else {
-                next_tokens[b] = next_tok;
-                all_done = false;
+                next_tokens[local_i] = next_tok;
+                remaining_active += 1;
             }
         }
-        if all_done {
+        if remaining_active == 0 {
             break;
+        }
+
+        // Dynamic active-batch compaction: shrink batch + KV cache once enough sequences finish
+        // so tail stragglers do not keep running full batch_size through all decoder layers + lm_head.
+        if remaining_active < cur_b
+            && (remaining_active * 4 <= cur_b * 3
+                || cur_b - remaining_active >= 8
+                || remaining_active <= 8)
+        {
+            let mut keep_local: Vec<u32> = Vec::with_capacity(remaining_active);
+            let mut new_active_orig: Vec<usize> = Vec::with_capacity(remaining_active);
+            let mut new_next_tokens: Vec<u32> = Vec::with_capacity(remaining_active);
+            let mut new_enc_mask: Vec<Vec<u32>> = Vec::with_capacity(remaining_active);
+            for local_i in 0..cur_b {
+                if !local_finished[local_i] {
+                    keep_local.push(local_i as u32);
+                    new_active_orig.push(active_orig[local_i]);
+                    new_next_tokens.push(next_tokens[local_i]);
+                    new_enc_mask.push(std::mem::take(&mut enc_mask[local_i]));
+                }
+            }
+            let keep_idx = Tensor::from_vec(keep_local, (remaining_active,), device)?;
+            enc_hidden = enc_hidden.contiguous()?.index_select(&keep_idx, 0)?;
+            cache.index_select(&keep_idx)?;
+            enc_mask = new_enc_mask;
+            active_orig = new_active_orig;
+            next_tokens = new_next_tokens;
+            local_finished = vec![false; remaining_active];
         }
     }
     let batch_decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -337,28 +401,104 @@ where
     Ok(outputs)
 }
 
+/// On-device batched temperature + top-k / top-p sampling via GPU binary-search threshold + Gumbel-Max.
+///
+/// Transfers only `[B]` sampled `u32` token IDs to CPU (256 bytes for `B=64`) instead of `[B, vocab]`
+/// F32 logits (67 MB for `B=64, V=262144`), eliminating the CPU full-vocab sort bottleneck.
+pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Result<Vec<u32>> {
+    let (b, vocab) = logits_2d.dims2()?;
+    let device = logits_2d.device();
+    let scaled = (logits_2d * (1.0 / cfg.temperature))?;
+
+    let top_p = cfg.top_p.filter(|&p| p > 0.0 && p < 1.0).map(|p| p as f32);
+    let top_k = cfg.top_k.filter(|&k| k > 0 && k < vocab);
+
+    let masked_scaled = if top_p.is_none() && top_k.is_none() {
+        scaled
+    } else {
+        let probs = candle_nn::ops::softmax_last_dim(&scaled)?;
+        let p_max = probs.max_keepdim(D::Minus1)?; // [B, 1]
+        let zeros_bv = probs.zeros_like()?;
+
+        let tau_p = if let Some(p_thresh) = top_p {
+            let top_p_t = Tensor::from_vec(vec![p_thresh; b], (b, 1), device)?;
+            let mut lo = Tensor::zeros((b, 1), DType::F32, device)?;
+            let mut hi = p_max.clone();
+            for _ in 0..10 {
+                let mid = ((&lo + &hi)? * 0.5)?;
+                let mask = probs.ge(&mid.broadcast_as((b, vocab))?)?;
+                let mass = mask.where_cond(&probs, &zeros_bv)?.sum_keepdim(D::Minus1)?;
+                let cond = mass.ge(&top_p_t)?;
+                lo = cond.where_cond(&mid, &lo)?;
+                hi = cond.where_cond(&hi, &mid)?;
+            }
+            Some(lo)
+        } else {
+            None
+        };
+
+        let tau_k = if let Some(k) = top_k {
+            let k_t = Tensor::from_vec(vec![k as f32; b], (b, 1), device)?;
+            let mut lo = Tensor::zeros((b, 1), DType::F32, device)?;
+            let mut hi = p_max.clone();
+            for _ in 0..10 {
+                let mid = ((&lo + &hi)? * 0.5)?;
+                let mask = probs.ge(&mid.broadcast_as((b, vocab))?)?;
+                let count = mask.to_dtype(DType::F32)?.sum_keepdim(D::Minus1)?;
+                let cond = count.gt(&k_t)?;
+                lo = cond.where_cond(&mid, &lo)?;
+                hi = cond.where_cond(&hi, &mid)?;
+            }
+            Some(hi.minimum(&p_max)?)
+        } else {
+            None
+        };
+
+        let tau = match (tau_p, tau_k) {
+            (Some(tp), Some(tk)) => tp.maximum(&tk)?.minimum(&p_max)?,
+            (Some(tp), None) => tp.minimum(&p_max)?,
+            (None, Some(tk)) => tk,
+            (None, None) => unreachable!(),
+        };
+
+        let final_mask = probs.ge(&tau.broadcast_as((b, vocab))?)?;
+        let neg_inf = (&zeros_bv + (-1e9f64))?;
+        final_mask.where_cond(&scaled, &neg_inf)?
+    };
+
+    let u = Tensor::rand(1e-6f32, 1.0f32, (b, vocab), device)?;
+    let gumbel = u.log()?.neg()?.log()?.neg()?;
+    (masked_scaled + gumbel)?
+        .argmax(D::Minus1)?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<u32>()
+}
+
 pub fn sample_next_token(
     raw_logits: &[f32],
     history: &[u32],
     cfg: &GenerationConfig,
     rng: &mut StdRng,
 ) -> Result<u32> {
-    let mut logits = raw_logits.to_vec();
-
-    // Apply Hugging Face style repetition penalty.
-    if (cfg.repetition_penalty - 1.0).abs() > 1e-6 && !history.is_empty() {
+    let apply_rep = (cfg.repetition_penalty - 1.0).abs() > 1e-6 && !history.is_empty();
+    let mut owned_logits: Vec<f32>;
+    let logits: &[f32] = if apply_rep {
+        owned_logits = raw_logits.to_vec();
         let penalty = cfg.repetition_penalty as f32;
         for &tok in history {
             let idx = tok as usize;
-            if idx < logits.len() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= penalty;
+            if idx < owned_logits.len() {
+                if owned_logits[idx] > 0.0 {
+                    owned_logits[idx] /= penalty;
                 } else {
-                    logits[idx] *= penalty;
+                    owned_logits[idx] *= penalty;
                 }
             }
         }
-    }
+        &owned_logits
+    } else {
+        raw_logits
+    };
 
     // Greedy argmax path.
     if cfg.temperature <= 0.0 {
@@ -370,22 +510,83 @@ pub fn sample_next_token(
         return Ok(best_idx as u32);
     }
 
-    // Temperature scaling.
     let inv_t = 1.0 / (cfg.temperature as f32);
-    let mut candidates: Vec<(usize, f32)> = logits
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| (i, v * inv_t))
-        .collect();
+    let p_thresh = cfg.top_p.filter(|&p| p > 0.0 && p < 1.0).map(|p| p as f32);
+    let top_k = cfg.top_k.filter(|&k| k > 0 && k < logits.len());
 
-    // Sort descending by logit for top-k / top-p truncation.
-    if cfg.top_k.is_some() || cfg.top_p.is_some() {
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Fast O(V) top-p path when top_k is not set: filter out negligible logits (< max - 14.0)
+    // before sorting so we sort ~5-100 tokens instead of the full 262k vocabulary.
+    if top_k.is_none() {
+        let mut max_s = f32::NEG_INFINITY;
+        for &v in logits {
+            let s = v * inv_t;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        if let Some(p_cut) = p_thresh {
+            let cutoff = max_s - 14.0;
+            let mut sum_exp = 0.0f32;
+            let mut filtered: Vec<(usize, f32)> = Vec::with_capacity(64);
+            for (i, &v) in logits.iter().enumerate() {
+                let s = v * inv_t;
+                let e = (s - max_s).exp();
+                sum_exp += e;
+                if s >= cutoff {
+                    filtered.push((i, e));
+                }
+            }
+            if sum_exp > 0.0 && !filtered.is_empty() {
+                filtered.sort_unstable_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let target_mass = p_cut * sum_exp;
+                let mut cum = 0.0f32;
+                let mut keep = 0usize;
+                for &(_, e) in &filtered {
+                    cum += e;
+                    keep += 1;
+                    if cum >= target_mass {
+                        break;
+                    }
+                }
+                if cum >= target_mass {
+                    keep = keep.max(1);
+                    let probs: Vec<f32> = filtered[..keep].iter().map(|(_, e)| *e).collect();
+                    let dist = WeightedIndex::new(&probs)
+                        .map_err(|e| candle_core::Error::Msg(format!("sampling failed: {e}")))?;
+                    return Ok(filtered[dist.sample(rng)].0 as u32);
+                }
+            }
+        } else {
+            // Pure temperature sampling without top_k/top_p: no sorting required.
+            let probs: Vec<f32> = logits.iter().map(|&v| (v * inv_t - max_s).exp()).collect();
+            let dist = WeightedIndex::new(&probs)
+                .map_err(|e| candle_core::Error::Msg(format!("sampling failed: {e}")))?;
+            return Ok(dist.sample(rng) as u32);
+        }
     }
 
-    if let Some(k) = cfg.top_k {
+    // General path (with top_k or ultra-flat top_p fallback): use O(V) quickselect when top_k is set.
+    let mut candidates: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, v * inv_t))
+        .collect();
+
+    if let Some(k) = top_k {
         let k = k.max(1).min(candidates.len());
+        candidates.select_nth_unstable_by(k - 1, |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
         candidates.truncate(k);
+        candidates.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else if p_thresh.is_some() {
+        candidates.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
 
     let max_logit = candidates
@@ -400,22 +601,19 @@ pub fn sample_next_token(
         }
     }
 
-    if let Some(p_thresh) = cfg.top_p {
-        let p_thresh = p_thresh as f32;
-        if p_thresh < 1.0 {
-            let mut cum = 0.0f32;
-            let mut keep = 0usize;
-            for &p in &probs {
-                cum += p;
-                keep += 1;
-                if cum >= p_thresh {
-                    break;
-                }
+    if let Some(p_cut) = p_thresh {
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &p in &probs {
+            cum += p;
+            keep += 1;
+            if cum >= p_cut {
+                break;
             }
-            keep = keep.max(1);
-            candidates.truncate(keep);
-            probs.truncate(keep);
         }
+        keep = keep.max(1);
+        candidates.truncate(keep);
+        probs.truncate(keep);
     }
 
     let dist = WeightedIndex::new(&probs)

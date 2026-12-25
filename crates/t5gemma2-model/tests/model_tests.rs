@@ -707,3 +707,40 @@ fn test_generate_batch_matches_single_and_early_stop() {
     assert_eq!(stopped[1].token_ids, s2.token_ids[..5]);
     assert_eq!(stopped[2].token_ids, s3.token_ids[..3]);
 }
+
+#[test]
+fn test_sample_batch_on_device_top_p_and_top_k() {
+    use t5gemma2_model::sample_batch_on_device;
+
+    let dev = Device::Cpu;
+    // Row 0: token 3 dominates (prob > 0.999); Row 1: tokens 1 and 5 split ~50/50, others tiny.
+    let mut data = vec![-20.0f32; 2 * 16];
+    data[3] = 10.0;
+    data[16 + 1] = 10.0;
+    data[16 + 5] = 10.0;
+    let logits = Tensor::from_vec(data, (2, 16), &dev).unwrap();
+
+    // Top-p = 0.95 must always pick 3 for row 0, and only {1, 5} for row 1.
+    let cfg_p = GenerationConfig {
+        temperature: 0.75,
+        top_p: Some(0.95),
+        ..Default::default()
+    };
+    for _ in 0..20 {
+        let toks = sample_batch_on_device(&logits, &cfg_p).unwrap();
+        assert_eq!(toks[0], 3);
+        assert!(toks[1] == 1 || toks[1] == 5, "unexpected token {}", toks[1]);
+    }
+
+    // Top-k = 1 must always pick the argmax (3 for row 0; 1 or 5 tie for row 1).
+    let cfg_k = GenerationConfig {
+        temperature: 0.75,
+        top_k: Some(1),
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        let toks = sample_batch_on_device(&logits, &cfg_k).unwrap();
+        assert_eq!(toks[0], 3);
+        assert!(toks[1] == 1 || toks[1] == 5, "unexpected token {}", toks[1]);
+    }
+}

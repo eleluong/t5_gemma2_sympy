@@ -29,6 +29,15 @@ impl LayerKvCache {
         self.k = None;
         self.v = None;
     }
+
+    /// Compact batch dimension (dim 0) to keep only active sequence indices.
+    pub fn index_select(&mut self, indices: &Tensor) -> Result<()> {
+        if let (Some(k), Some(v)) = (self.k.take(), self.v.take()) {
+            self.k = Some(k.contiguous()?.index_select(indices, 0)?);
+            self.v = Some(v.contiguous()?.index_select(indices, 0)?);
+        }
+        Ok(())
+    }
 }
 
 /// Encoder-decoder cache matching `transformers.EncoderDecoderCache` for T5Gemma 2:
@@ -80,5 +89,21 @@ impl EncoderDecoderCache {
         for cross in &mut self.cross_attn {
             *cross = None;
         }
+    }
+
+    /// Compact batch dimension (dim 0) across all self-attention and cross-attention caches.
+    pub fn index_select(&mut self, indices: &Tensor) -> Result<()> {
+        for layer in &mut self.self_attn {
+            layer.index_select(indices)?;
+        }
+        for cross in &mut self.cross_attn {
+            if let Some((k, v)) = cross.take() {
+                *cross = Some((
+                    k.contiguous()?.index_select(indices, 0)?,
+                    v.contiguous()?.index_select(indices, 0)?,
+                ));
+            }
+        }
+        Ok(())
     }
 }
