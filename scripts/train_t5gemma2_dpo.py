@@ -221,6 +221,27 @@ def seq_logps_and_nll(
     return logps, mean_nll
 
 
+def _bar(cur: int, tot: int, width: int = 20) -> str:
+    frac = min(1.0, max(0.0, cur / max(1, tot)))
+    filled = int(round(frac * width))
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+
+def _fmt_dur(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _vram_str(device: torch.device) -> str:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return ""
+    alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
+    peak = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+    return f" | vram={alloc:.1f}/{peak:.1f}GB"
+
+
 def precompute_ref_logps(
     model: Any,
     dataset: Seq2SeqDPODataset,
@@ -239,10 +260,13 @@ def precompute_ref_logps(
         collate_fn=make_dpo_collate_fn(pad_token_id),
         pin_memory=(device.type == "cuda"),
     )
+    total = len(dataset)
+    log_interval = max(1, len(loader) // 10)
     offset = 0
     t0 = time.time()
+    print(f"[Ref {label}] Starting reference log-prob pass ({total} pairs, {len(loader)} batches)...", flush=True)
     with torch.inference_mode():
-        for batch in loader:
+        for b_idx, batch in enumerate(loader, start=1):
             inp = batch["input_ids"].to(device)
             mask = batch["attention_mask"].to(device)
             ch = batch["chosen_labels"].to(device)
@@ -255,7 +279,15 @@ def precompute_ref_logps(
                 dataset.samples[offset + i]["ref_chosen_logp"] = ch_vals[i]
                 dataset.samples[offset + i]["ref_rejected_logp"] = rj_vals[i]
             offset += len(ch_vals)
-    print(f"Precomputed {label} reference logps for {offset} pairs in {time.time() - t0:.1f}s")
+            if b_idx == 1 or b_idx % log_interval == 0 or b_idx == len(loader):
+                dt = time.time() - t0
+                rate = offset / max(dt, 1e-6)
+                eta = (total - offset) / max(rate, 1e-6)
+                print(
+                    f"[Ref {label}] {_bar(offset, total)} {offset:>5}/{total} ({100.0 * offset / max(1, total):5.1f}%) | "
+                    f"{rate:5.1f} pairs/s | elapsed={_fmt_dur(dt)} | eta={_fmt_dur(eta)}{_vram_str(device)}",
+                    flush=True,
+                )
 
 
 def compute_dpo_batch_loss(
@@ -393,19 +425,40 @@ def main() -> None:
         train_rows = all_train
         val_rows = load_jsonl(args.val_file)
     elif args.val_ratio > 0 and len(all_train) >= 10:
+        # Group by source_id (or prompt) so multi-pair prompts never leak across train/val
         rng = random.Random(args.seed)
-        shuffled = list(all_train)
-        rng.shuffle(shuffled)
-        n_val = max(1, int(round(len(shuffled) * args.val_ratio)))
-        val_rows = shuffled[:n_val]
-        train_rows = shuffled[n_val:]
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in all_train:
+            gid = str(row.get("source_id") or row.get("prompt", ""))
+            groups.setdefault(gid, []).append(row)
+        group_ids = list(groups.keys())
+        rng.shuffle(group_ids)
+        n_val_groups = max(1, int(round(len(group_ids) * args.val_ratio)))
+        val_gids = set(group_ids[:n_val_groups])
+        val_rows = [r for gid in group_ids[:n_val_groups] for r in groups[gid]]
+        train_rows = [r for gid in group_ids[n_val_groups:] for r in groups[gid]]
+        rng.shuffle(train_rows)
+        print(
+            f"Grouped train/val split by source_id: "
+            f"train={len(train_rows)} ({len(group_ids) - len(val_gids)} prompts) | "
+            f"val={len(val_rows)} ({len(val_gids)} prompts) | prompt_overlap=0"
+        )
     else:
         train_rows = all_train
         val_rows = []
 
     train_ds = Seq2SeqDPODataset(train_rows, tokenizer, args.max_input_len, args.max_target_len)
     val_ds = Seq2SeqDPODataset(val_rows, tokenizer, args.max_input_len, args.max_target_len) if val_rows else None
-    print(f"Loaded DPO pairs: train={len(train_ds)} | val={len(val_ds) if val_ds else 0}")
+    if train_ds.samples:
+        avg_ch = sum(len(s["chosen_labels"]) for s in train_ds.samples) / len(train_ds.samples)
+        avg_rj = sum(len(s["rejected_labels"]) for s in train_ds.samples) / len(train_ds.samples)
+        ch_gt = 100.0 * sum(1 for s in train_ds.samples if len(s["chosen_labels"]) > len(s["rejected_labels"])) / len(train_ds.samples)
+        print(
+            f"Loaded DPO pairs: train={len(train_ds)} | val={len(val_ds) if val_ds else 0} | "
+            f"tok_len chosen={avg_ch:.1f} vs rejected={avg_rj:.1f} (chosen>rej={ch_gt:.1f}%)"
+        )
+    else:
+        print(f"Loaded DPO pairs: train={len(train_ds)} | val={len(val_ds) if val_ds else 0}")
 
     load_kwargs: dict[str, Any] = {"dtype": dtype}
     if device.type == "cuda":
@@ -482,12 +535,32 @@ def main() -> None:
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], **opt_kwargs)
     scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps)
 
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+    print(
+        f"\n[Train] Starting DPO: {total_opt_steps} opt steps "
+        f"({len(train_loader)} micro-batches/epoch x {args.epochs} epochs, grad_accum={args.grad_accum}, warmup={warmup_steps})",
+        flush=True,
+    )
+
+    history: list[dict[str, Any]] = []
+    if val_loader is not None:
+        val_m0 = evaluate_dpo(model, val_loader, args.beta, args.nll_weight, args.length_normalize, device)
+        print(
+            f"[Val step=   0] loss={val_m0['loss']:.4f} dpo={val_m0['dpo_loss']:.4f} sft={val_m0['sft_loss']:.4f} "
+            f"acc={val_m0['reward_acc']*100:5.1f}% margin={val_m0['reward_margin']:+.3f} "
+            f"(r+={val_m0['chosen_reward']:+.3f} r-={val_m0['rejected_reward']:+.3f})",
+            flush=True,
+        )
+        history.append({"epoch": 0, "step": 0, **{f"val_{k}": v for k, v in val_m0.items()}})
+
     model.train()
     opt_step = 0
     acc_metrics: dict[str, float] = {}
     micro_count = 0
     t0 = time.time()
-    history: list[dict[str, Any]] = []
+    step_t0 = time.time()
     stop_training = False
 
     for epoch in range(1, args.epochs + 1):
@@ -510,7 +583,7 @@ def main() -> None:
 
             is_boundary = (step_idx % args.grad_accum == 0) or (step_idx == len(train_loader))
             if is_boundary:
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0))
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -520,22 +593,30 @@ def main() -> None:
                     avg = {k: v / max(1, micro_count) for k, v in acc_metrics.items()}
                     cur_lr = scheduler.get_last_lr()[0]
                     elapsed = time.time() - t0
+                    sec_per_step = elapsed / max(1, opt_step)
+                    eta = sec_per_step * max(0, total_opt_steps - opt_step)
+                    pct = 100.0 * opt_step / max(1, total_opt_steps)
                     print(
-                        f"epoch={epoch}/{args.epochs} step={opt_step}/{total_opt_steps} "
-                        f"loss={avg['loss']:.4f} dpo={avg['dpo_loss']:.4f} sft={avg['sft_loss']:.4f} "
-                        f"acc={avg['reward_acc']*100:.1f}% margin={avg['reward_margin']:+.3f} "
-                        f"lr={cur_lr:.2e} elapsed={elapsed:.1f}s"
+                        f"[Step {opt_step:>4}/{total_opt_steps}] {_bar(opt_step, total_opt_steps)} {pct:5.1f}% | Ep {epoch}/{args.epochs} | "
+                        f"loss={avg['loss']:.4f} dpo={avg['dpo_loss']:.4f} sft={avg['sft_loss']:.4f} | "
+                        f"acc={avg['reward_acc']*100:5.1f}% margin={avg['reward_margin']:+.3f} "
+                        f"(r+={avg['chosen_reward']:+.3f} r-={avg['rejected_reward']:+.3f}) | "
+                        f"gn={grad_norm:.2f} lr={cur_lr:.2e} | "
+                        f"{sec_per_step:.1f}s/st elapsed={_fmt_dur(elapsed)} eta={_fmt_dur(eta)}{_vram_str(device)}",
+                        flush=True,
                     )
-                    history.append({"epoch": epoch, "step": opt_step, "lr": cur_lr, **avg})
+                    history.append({"epoch": epoch, "step": opt_step, "lr": cur_lr, "grad_norm": grad_norm, **avg})
                     acc_metrics = {}
                     micro_count = 0
 
                 if val_loader is not None and args.eval_every > 0 and (opt_step % args.eval_every == 0):
+                    t_val = time.time()
                     val_m = evaluate_dpo(model, val_loader, args.beta, args.nll_weight, args.length_normalize, device)
                     print(
-                        f"[Val] step={opt_step} val_loss={val_m['loss']:.4f} "
-                        f"val_dpo={val_m['dpo_loss']:.4f} val_acc={val_m['reward_acc']*100:.1f}% "
-                        f"val_margin={val_m['reward_margin']:+.3f}"
+                        f"[Val step={opt_step:>4}] loss={val_m['loss']:.4f} dpo={val_m['dpo_loss']:.4f} sft={val_m['sft_loss']:.4f} "
+                        f"acc={val_m['reward_acc']*100:5.1f}% margin={val_m['reward_margin']:+.3f} "
+                        f"(r+={val_m['chosen_reward']:+.3f} r-={val_m['rejected_reward']:+.3f}) | {time.time() - t_val:.1f}s",
+                        flush=True,
                     )
                     history.append({"epoch": epoch, "step": opt_step, **{f"val_{k}": v for k, v in val_m.items()}})
 
@@ -544,11 +625,13 @@ def main() -> None:
                     break
 
         if val_loader is not None and not stop_training:
+            t_val = time.time()
             val_m = evaluate_dpo(model, val_loader, args.beta, args.nll_weight, args.length_normalize, device)
             print(
-                f"[Val] epoch={epoch} val_loss={val_m['loss']:.4f} "
-                f"val_dpo={val_m['dpo_loss']:.4f} val_acc={val_m['reward_acc']*100:.1f}% "
-                f"val_margin={val_m['reward_margin']:+.3f}"
+                f"[Val epoch={epoch:>3}] loss={val_m['loss']:.4f} dpo={val_m['dpo_loss']:.4f} sft={val_m['sft_loss']:.4f} "
+                f"acc={val_m['reward_acc']*100:5.1f}% margin={val_m['reward_margin']:+.3f} "
+                f"(r+={val_m['chosen_reward']:+.3f} r-={val_m['rejected_reward']:+.3f}) | {time.time() - t_val:.1f}s",
+                flush=True,
             )
             history.append({"epoch": epoch, "step": opt_step, **{f"val_{k}": v for k, v in val_m.items()}})
 
