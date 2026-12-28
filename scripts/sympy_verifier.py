@@ -274,17 +274,92 @@ def check_verify_solution_uses_sympy(code: str) -> tuple[bool, str]:
         return False, f"syntax_error: {exc.msg}"
 
     # Reject top-level unconditional constant bool or pure-literal assignment to `result`
-    for node in tree.body:
+    for idx, node in enumerate(tree.body):
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "result":
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
                         return False, "hardcoded_bool_result"
-                    if _expr_is_pure_literal_or_const_compare(node.value) and not (
-                        isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)
-                    ):
-                        # Allow `result = 0` as loop initializer for verify_step, reject `result = (1 == 1)`
-                        return False, "hardcoded_literal_result"
+                    if _expr_is_pure_literal_or_const_compare(node.value):
+                        # Allow `result = 0` ONLY as an early initializer before control flow,
+                        # NEVER as the final top-level statement overwriting prior checks!
+                        is_int_init = (
+                            isinstance(node.value, ast.Constant)
+                            and isinstance(node.value.value, int)
+                            and not isinstance(node.value.value, bool)
+                        )
+                        if not is_int_init:
+                            return False, "hardcoded_literal_result"
+                        if idx == len(tree.body) - 1:
+                            return False, "final_hardcoded_result"
+
+    # Reject tautological comparisons (a == a, a != a, x == y where x and y have identical RHS AST,
+    # or A*B - B*A), hardcoded `step1_valid = True` dummy flags, and raw SymPy expressions
+    # (like `ode_check = sp.simplify(...)` without `== 0`) coerced directly via `bool(...)`.
+    var_ast_dumps: dict[str, str] = {}
+    var_assign_counts: Counter[str] = Counter()
+    hardcoded_step_vars: set[str] = set()
+    raw_sympy_expr_vars: set[str] = set()
+    _RAW_EXPR_FUNCS = {"simplify", "trigsimp", "expand", "factor", "diff", "integrate", "Derivative", "limit"}
+    _STEP_FLAG_RE = re.compile(r"^step_?\d+_?(valid|ok|correct|pass|check)$", re.IGNORECASE)
+
+    def _canonical_mul_factors(expr: ast.AST) -> list[str] | None:
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            left = _canonical_mul_factors(expr.left) or [ast.dump(expr.left)]
+            right = _canonical_mul_factors(expr.right) or [ast.dump(expr.right)]
+            return sorted(left + right)
+        return None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            vname = stmt.targets[0].id
+            var_assign_counts[vname] += 1
+            var_ast_dumps[vname] = ast.dump(stmt.value)
+            if _STEP_FLAG_RE.match(vname) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                hardcoded_step_vars.add(vname)
+            elif vname in hardcoded_step_vars:
+                hardcoded_step_vars.discard(vname)
+            if isinstance(stmt.value, ast.Call):
+                fn = stmt.value.func
+                fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if fname in _RAW_EXPR_FUNCS:
+                    raw_sympy_expr_vars.add(vname)
+                elif vname in raw_sympy_expr_vars:
+                    raw_sympy_expr_vars.discard(vname)
+
+    if any(var_assign_counts[v] == 1 for v in hardcoded_step_vars):
+        return False, "hardcoded_step_flag"
+
+    for node in ast.walk(tree):
+        # 1) Tautological comparison: `x == x`, `x != x`, or `x == y` where x and y share identical RHS AST
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            if isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                l_dump = ast.dump(node.left)
+                r_dump = ast.dump(node.comparators[0])
+                if l_dump == r_dump:
+                    return False, "tautology_compare"
+                if isinstance(node.left, ast.Name) and isinstance(node.comparators[0], ast.Name):
+                    ld = var_ast_dumps.get(node.left.id)
+                    rd = var_ast_dumps.get(node.comparators[0].id)
+                    if ld is not None and ld == rd:
+                        return False, "tautology_compare"
+        # 2) Commutative self-subtraction: `A * B - B * A` or `X - X`
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+            if ast.dump(node.left) == ast.dump(node.right):
+                return False, "tautology_sub"
+            lf = _canonical_mul_factors(node.left)
+            rf = _canonical_mul_factors(node.right)
+            if lf is not None and rf is not None and lf == rf:
+                return False, "tautology_sub"
+        # 3) Raw SymPy expression (e.g. `ode_check = sp.simplify(...)`) passed directly into `bool(...)` without `== 0`
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in raw_sympy_expr_vars:
+                return False, "missing_comparison_on_sympy_expr"
+            if isinstance(arg0, ast.BoolOp):
+                for val in arg0.values:
+                    if isinstance(val, ast.Name) and val.id in raw_sympy_expr_vars:
+                        return False, "missing_comparison_on_sympy_expr"
 
     used_verify_call = _expr_has_verify_call(tree)
     if not used_verify_call:
