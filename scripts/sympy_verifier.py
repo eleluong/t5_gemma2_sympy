@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import multiprocessing as mp
+import os
 import queue
 import re
 import sys
@@ -1141,12 +1142,25 @@ _GLOBAL_POOL: _SymPyWorkerPool | None = None
 _POOL_LOCK = threading.Lock()
 
 
+def configure_worker_pool(size: int) -> None:
+    """Resize the global persistent SymPy worker pool (safe to call before parallel verification)."""
+    global _GLOBAL_POOL
+    size = max(1, int(size))
+    with _POOL_LOCK:
+        if _GLOBAL_POOL is not None:
+            if _GLOBAL_POOL._size == size:
+                return
+            _GLOBAL_POOL.shutdown()
+        _GLOBAL_POOL = _SymPyWorkerPool(size=size)
+
+
 def _get_pool() -> _SymPyWorkerPool:
     global _GLOBAL_POOL
     if _GLOBAL_POOL is None:
         with _POOL_LOCK:
             if _GLOBAL_POOL is None:
-                _GLOBAL_POOL = _SymPyWorkerPool(size=4)
+                default_size = int(os.environ.get("SYMPY_VERIFY_WORKERS", "4"))
+                _GLOBAL_POOL = _SymPyWorkerPool(size=max(1, default_size))
     return _GLOBAL_POOL
 
 
