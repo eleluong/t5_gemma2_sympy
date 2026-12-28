@@ -1,0 +1,129 @@
+{
+  "elapsed_s": 18.39,
+  "stats": {
+    "v3_val_dropped_len": 19,
+    "v3_val_dropped_non_sympy": 44,
+    "v3_train_dropped_non_sympy": 1129,
+    "v3_train_dropped_len": 191,
+    "extra_loaded_v4_hard_prog": 1779,
+    "extra_dropped_non_sympy": 91,
+    "extra_loaded_v4_llm_l5_extreme": 465,
+    "extra_loaded_v4_llm_l4_weak_tasks": 465,
+    "extra_loaded_v4_multiclaim_verify": 1000,
+    "extra_dropped_len": 161,
+    "extra_added_train": 3041
+  },
+  "leakage": {
+    "train_vs_val_dedup": 0,
+    "train_vs_val_prob": 0,
+    "train_vs_bench3_dedup": 0,
+    "train_vs_bench3_prob": 0,
+    "train_vs_bench4_dedup": 0,
+    "train_vs_bench4_prob": 0,
+    "val_vs_bench4_dedup": 0
+  },
+  "train_v4_sympy": {
+    "count": 10236,
+    "by_task": {
+      "sympy_solve": 3626,
+      "sympy_prove_identity": 615,
+      "sympy_verify_solution": 1853,
+      "sympy_latex_to_sympy": 804,
+      "sympy_verify_step": 228,
+      "sympy_fix": 1281,
+      "sympy_translate": 1312,
+      "sympy_word_problem": 517
+    },
+    "by_complexity": {
+      "L5_extreme": 1399,
+      "L2_multistep": 4104,
+      "L1_direct": 1845,
+      "L3_constrained": 1775,
+      "L4_synthesis": 1113
+    },
+    "by_difficulty": {
+      "extreme": 1399,
+      "medium": 3776,
+      "easy": 2173,
+      "hard": 2888
+    },
+    "by_lang": {
+      "en": 5126,
+      "vi": 5110
+    },
+    "by_prompt_style": {
+      "structured": 3781,
+      "open_ended": 3457,
+      "headerless": 2998
+    }
+  },
+  "val_v4_sympy": {
+    "count": 658,
+    "by_task": {
+      "sympy_verify_step": 52,
+      "sympy_fix": 83,
+      "sympy_word_problem": 71,
+      "sympy_translate": 51,
+      "sympy_prove_identity": 73,
+      "sympy_solve": 145,
+      "sympy_verify_solution": 139,
+      "sympy_latex_to_sympy": 44
+    },
+    "by_complexity": {
+      "L3_constrained": 87,
+      "L1_direct": 124,
+      "L2_multistep": 215,
+      "L4_synthesis": 101,
+      "L5_extreme": 131
+    },
+    "by_difficulty": {
+      "hard": 188,
+      "easy": 141,
+      "medium": 198,
+      "extreme": 131
+    },
+    "by_lang": {
+      "vi": 322,
+      "en": 336
+    },
+    "by_prompt_style": {
+      "open_ended": 219,
+      "headerless": 214,
+      "structured": 225
+    }
+  },
+  "benchmark_v4_hard_open": {
+    "count": 214,
+    "by_task": {
+      "sympy_solve": 73,
+      "sympy_verify_solution": 66,
+      "sympy_word_problem": 14,
+      "sympy_prove_identity": 32,
+      "sympy_fix": 12,
+      "sympy_latex_to_sympy": 1,
+      "sympy_verify_step": 10,
+      "sympy_translate": 6
+    },
+    "by_complexity": {
+      "L1_direct": 12,
+      "L2_multistep": 38,
+      "L3_constrained": 28,
+      "L4_synthesis": 49,
+      "L5_extreme": 87
+    },
+    "by_difficulty": {
+      "easy": 12,
+      "medium": 38,
+      "hard": 77,
+      "extreme": 87
+    },
+    "by_lang": {
+      "en": 107,
+      "vi": 107
+    },
+    "by_prompt_style": {
+      "open_ended": 147,
+      "headerless": 67
+    }
+  }
+}

@@ -72,6 +72,18 @@ def freeze_vision_modules(model: Any) -> int:
     return frozen
 
 
+def offload_vision_to_cpu(model: Any) -> int:
+    """Move unused SigLIP vision modules off GPU to CPU (0 MB GPU VRAM for text-only)."""
+    moved = 0
+    for name, mod in model.named_modules():
+        if name.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+            mod.to("cpu")
+            moved += sum(p.numel() for p in mod.parameters())
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return moved
+
+
 def find_lora_targets(model: Any) -> list[str]:
     candidates = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     present: set[str] = set()
@@ -313,7 +325,7 @@ def save_merged_checkpoint(model: Any, tokenizer: Any, out_dir: Path, is_lora: b
     else:
         print(f"Saving full model checkpoint to {out_dir}...")
         merged = model
-    merged.save_pretrained(out_dir, safe_serialization=True)
+    merged.save_pretrained(out_dir)
     tokenizer.save_pretrained(out_dir)
     has_st = any(out_dir.glob("*.safetensors"))
     print(f"Saved DPO checkpoint to {out_dir} (safetensors_present={has_st}).")
@@ -408,7 +420,8 @@ def main() -> None:
         )
 
     frozen_vis = freeze_vision_modules(model)
-    print(f"Frozen vision params: {frozen_vis:,}")
+    offloaded_vis = offload_vision_to_cpu(model)
+    print(f"Frozen vision params: {frozen_vis:,} | Offloaded to CPU: {offloaded_vis:,} (text-only GPU)")
 
     # 1) Precompute reference logps ONCE before attaching LoRA / updating weights
     precompute_ref_logps(

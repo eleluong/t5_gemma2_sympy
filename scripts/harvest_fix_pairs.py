@@ -70,6 +70,9 @@ def main() -> None:
     print(f"Loading {args.model} on {device} ({dtype}) | probing {len(src_rows)} rows for self-failures...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForSeq2SeqLM.from_pretrained(args.model, dtype=dtype).to(device)
+    for _n, _m in model.named_modules():
+        if _n.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+            _m.to("cpu")
     model.eval()
 
     harvested: list[dict[str, Any]] = []

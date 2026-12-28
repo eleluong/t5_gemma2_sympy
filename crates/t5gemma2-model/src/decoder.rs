@@ -36,6 +36,7 @@ struct T5Gemma2MergedAttention {
     head_dim: usize,
     scaling: f64,
     softcap: Option<f64>,
+    sliding_window: Option<usize>,
 }
 
 impl T5Gemma2MergedAttention {
@@ -93,6 +94,7 @@ impl T5Gemma2MergedAttention {
             head_dim,
             scaling: config.attn_scaling(),
             softcap: config.attn_logit_softcapping,
+            sliding_window: config.sliding_window,
         })
     }
 
@@ -103,7 +105,7 @@ impl T5Gemma2MergedAttention {
         encoder_hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        merged_mask: &Tensor,
+        merged_mask: Option<&Tensor>,
         mut cache: Option<&mut EncoderDecoderCache>,
         hook: &mut H,
     ) -> Result<Tensor> {
@@ -171,15 +173,34 @@ impl T5Gemma2MergedAttention {
             (ck, cv)
         };
 
-        let k_merged = Tensor::cat(&[&k_self, &k_cross], 2)?;
-        let v_merged = Tensor::cat(&[&v_self, &v_cross], 2)?;
+        // For unmasked single-token decode on sliding-window layers, slice self-KV to the
+        // active window `[len - W .. len)` so every merged KV entry is valid (mask = None),
+        // enabling FlashAttention (CUDA) and FlashDecoding `sdpa_vector` (Metal).
+        let (k_self_eff, v_self_eff) = if merged_mask.is_none() && self.layer_type.is_sliding() {
+            if let Some(w) = self.sliding_window {
+                let self_len = k_self.dim(2)?;
+                if self_len > w {
+                    let start = self_len - w;
+                    (k_self.narrow(2, start, w)?, v_self.narrow(2, start, w)?)
+                } else {
+                    (k_self, v_self)
+                }
+            } else {
+                (k_self, v_self)
+            }
+        } else {
+            (k_self, v_self)
+        };
+
+        let k_merged = Tensor::cat(&[&k_self_eff, &k_cross], 2)?;
+        let v_merged = Tensor::cat(&[&v_self_eff, &v_cross], 2)?;
 
         let attn = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::AttnCore, || {
             attention_forward(
                 &q,
                 &k_merged,
                 &v_merged,
-                Some(merged_mask),
+                merged_mask,
                 self.scaling,
                 self.softcap,
                 self.num_kv_groups,
@@ -256,7 +277,7 @@ impl T5Gemma2DecoderLayer {
         encoder_hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        merged_mask: &Tensor,
+        merged_mask: Option<&Tensor>,
         cache: Option<&mut EncoderDecoderCache>,
         hook: &mut H,
     ) -> Result<Tensor> {
@@ -388,17 +409,29 @@ impl T5Gemma2Decoder {
             self.embed_tokens.forward(decoder_input_ids)
         })?;
 
-        let masks = build_decoder_merged_masks(
-            b,
-            q_len,
-            past_len,
-            enc_len,
-            decoder_attention_mask,
-            encoder_attention_mask,
-            self.config.sliding_window,
-            embeds.dtype(),
-            embeds.device(),
-        )?;
+        let has_dec_padding = decoder_attention_mask
+            .map(|rows| rows.iter().any(|r| r.iter().any(|&m| m == 0)))
+            .unwrap_or(false);
+        let has_enc_padding = encoder_attention_mask
+            .map(|rows| rows.iter().any(|r| r.iter().any(|&m| m == 0)))
+            .unwrap_or(false);
+        let unmasked_decode = q_len == 1 && !has_dec_padding && !has_enc_padding;
+
+        let masks = if unmasked_decode {
+            None
+        } else {
+            Some(build_decoder_merged_masks(
+                b,
+                q_len,
+                past_len,
+                enc_len,
+                decoder_attention_mask,
+                encoder_attention_mask,
+                self.config.sliding_window,
+                embeds.dtype(),
+                embeds.device(),
+            )?)
+        };
 
         let mut rope_cache: HashMap<LayerType, (Tensor, Tensor)> = HashMap::new();
         for lt in self.config.resolved_layer_types() {
@@ -415,10 +448,10 @@ impl T5Gemma2Decoder {
         let mut h = embeds;
         for layer in &self.layers {
             let (cos, sin) = &rope_cache[&layer.layer_type];
-            let mask = match layer.layer_type {
-                LayerType::FullAttention => &masks.full,
-                LayerType::SlidingAttention => &masks.sliding,
-            };
+            let mask = masks.as_ref().map(|m| match layer.layer_type {
+                LayerType::FullAttention => &m.full,
+                LayerType::SlidingAttention => &m.sliding,
+            });
             h = layer.forward_with_hook(
                 &h,
                 encoder_hidden_states,

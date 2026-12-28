@@ -29,10 +29,11 @@ LEVEL_WEIGHTS: dict[str, int] = {
 # Axis 2: Complexity Tiers (mapped to legacy `difficulty` for backward compat)
 # ---------------------------------------------------------------------------
 COMPLEXITY_WEIGHTS: dict[str, int] = {
-    "L1_direct": 25,
-    "L2_multistep": 35,
-    "L3_constrained": 25,
+    "L1_direct": 20,
+    "L2_multistep": 33,
+    "L3_constrained": 24,
     "L4_synthesis": 15,
+    "L5_extreme": 8,
 }
 
 COMPLEXITY_TO_DIFFICULTY: dict[str, str] = {
@@ -40,6 +41,7 @@ COMPLEXITY_TO_DIFFICULTY: dict[str, str] = {
     "L2_multistep": "medium",
     "L3_constrained": "hard",
     "L4_synthesis": "hard",
+    "L5_extreme": "extreme",
 }
 
 COMPLEXITY_DESCRIPTIONS: dict[str, str] = {
@@ -47,6 +49,7 @@ COMPLEXITY_DESCRIPTIONS: dict[str, str] = {
     "L2_multistep": "3-5 chained steps combining 2+ concepts (e.g., find derivative -> tangent line -> intersection).",
     "L3_constrained": "Includes domain restrictions, extraneous roots, parameter m/k conditions, or piecewise/boundary cases.",
     "L4_synthesis": "Non-routine modeling, multi-concept word problem, tricky identity, or subtle reasoning error.",
+    "L5_extreme": "Olympiad / Putnam / THPT QG Q48-50 / graduate-level multi-stage symbolic problem (parametric optimization with domain/integer filtering, coupled ODEs/IVPs, Lagrange multipliers, 3D analytic geometry, recurrences/generating functions, Diophantine/modular systems, or subtle multi-step proofs).",
 }
 
 # ---------------------------------------------------------------------------

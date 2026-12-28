@@ -190,7 +190,15 @@ fn make_tiny_multimodal_model(
 ) -> (T5Gemma2ForConditionalGeneration, T5Gemma2Config) {
     let (cfg, tensors) = make_tiny_tensors(with_softcap);
     let vb = VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu);
-    let model = T5Gemma2ForConditionalGeneration::load(cfg.clone(), vb).expect("load tiny model");
+    let model = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg.clone(),
+        LoadOptions {
+            compute_type: ComputeType::Float32,
+            load_vision: true,
+        },
+        vb,
+    )
+    .expect("load tiny model");
     (model, cfg)
 }
 
@@ -742,5 +750,132 @@ fn test_sample_batch_on_device_top_p_and_top_k() {
         let toks = sample_batch_on_device(&logits, &cfg_k).unwrap();
         assert_eq!(toks[0], 3);
         assert!(toks[1] == 1 || toks[1] == 5, "unexpected token {}", toks[1]);
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_flash_attention_head_dim_256_parity() {
+    use t5gemma2_model::layers::attention_forward;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return, // Skip if no Metal device available
+    };
+    let cpu = Device::Cpu;
+
+    let make_tensor = |seed_init: u64, shape: &[usize]| -> Tensor {
+        let n: usize = shape.iter().product();
+        let mut seed = seed_init;
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..n {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+            data.push((u - 0.5) * 0.5);
+        }
+        Tensor::from_vec(data, shape, &cpu).unwrap()
+    };
+
+    let b = 2;
+    let q_heads = 4;
+    let kv_heads = 1; // GQA 4:1 (matches T5Gemma 2)
+    let n_rep = q_heads / kv_heads;
+    let head_dim = 256;
+    let scale = (head_dim as f64).powf(-0.5);
+
+    // 1. Full FlashAttention (steel_attention): q_len = 32, k_len = 32, unmasked & masked (sliding)
+    let q_cpu = make_tensor(101, &[b, q_heads, 32, head_dim]);
+    let k_cpu = make_tensor(202, &[b, kv_heads, 32, head_dim]);
+    let v_cpu = make_tensor(303, &[b, kv_heads, 32, head_dim]);
+
+    let enc_masks_cpu = build_encoder_masks(None, b, 32, Some(8), DType::F32, &cpu).unwrap();
+    let sliding_mask_cpu = enc_masks_cpu.sliding.unwrap();
+
+    for (name, mask_opt) in [("unmasked", None), ("sliding_mask", Some(&sliding_mask_cpu))] {
+        let ref_out = attention_forward(&q_cpu, &k_cpu, &v_cpu, mask_opt, scale, None, n_rep)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        for (dtype, tol) in [
+            (DType::F32, 1e-4f32),
+            (DType::F16, 5e-3f32),
+            (DType::BF16, 2e-2f32),
+        ] {
+            let q_m = q_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let k_m = k_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let v_m = v_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let m_m = mask_opt.map(|m| m.to_device(&metal).unwrap().to_dtype(dtype).unwrap());
+
+            let out_m = attention_forward(&q_m, &k_m, &v_m, m_m.as_ref(), scale, None, n_rep)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(&cpu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+
+            let max_diff = ref_out
+                .iter()
+                .zip(out_m.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= tol,
+                "metal steel_attention ({name}, {dtype:?}) max_diff={max_diff} > {tol}"
+            );
+        }
+    }
+
+    // 2. FlashDecoding (sdpa_vector, k_len = 64) with and without softcap, plus 2-pass (k_len = 1280)
+    for (k_len, softcap) in [(64usize, None), (64usize, Some(50.0)), (1280usize, None)] {
+        let q_cpu = make_tensor(404, &[b, q_heads, 1, head_dim]);
+        let k_cpu = make_tensor(505, &[b, kv_heads, k_len, head_dim]);
+        let v_cpu = make_tensor(606, &[b, kv_heads, k_len, head_dim]);
+
+        let ref_out = attention_forward(&q_cpu, &k_cpu, &v_cpu, None, scale, softcap, n_rep)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        for (dtype, tol) in [
+            (DType::F32, 1e-4f32),
+            (DType::F16, 5e-3f32),
+            (DType::BF16, 2e-2f32),
+        ] {
+            let q_m = q_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let k_m = k_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let v_m = v_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+
+            let out_m = attention_forward(&q_m, &k_m, &v_m, None, scale, softcap, n_rep)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(&cpu)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+
+            let max_diff = ref_out
+                .iter()
+                .zip(out_m.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= tol,
+                "metal sdpa_vector (k_len={k_len}, softcap={softcap:?}, {dtype:?}) max_diff={max_diff} > {tol}"
+            );
+        }
     }
 }

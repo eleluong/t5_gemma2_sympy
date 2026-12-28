@@ -29,6 +29,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generate_programmatic_data import SEED_GENERATORS, expand_seed_multiview  # noqa: E402
+from prompts import sample_diverse_prompt  # noqa: E402
 from sympy_verifier import (  # noqa: E402
     dedup_hash,
     load_jsonl,
@@ -47,29 +48,30 @@ MECHANICAL_TASKS = {
     "sympy_word_problem",
 }
 
-# Upweight harder/weaker tasks when sampling from train_v3.jsonl
+# Heavily upweight failed/weak tasks for Phase-2 DPO; downweight saturated sympy_solve
 DEFAULT_TRAIN_TASK_WEIGHTS = {
-    "sympy_word_problem": 2.0,
-    "sympy_verify_step": 2.0,
-    "sympy_fix": 1.6,
-    "sympy_prove_identity": 1.6,
-    "sympy_verify_solution": 1.4,
+    "sympy_word_problem": 2.8,
+    "sympy_verify_step": 2.8,
+    "sympy_prove_identity": 2.2,
+    "sympy_fix": 2.0,
+    "sympy_translate": 1.8,
+    "sympy_verify_solution": 1.5,
     "sympy_latex_to_sympy": 1.2,
-    "sympy_translate": 1.0,
-    "sympy_solve": 0.9,
+    "sympy_solve": 0.3,
 }
 
 COMPLEXITY_WEIGHTS = {
-    "L3_constrained": 0.40,
-    "L2_multistep": 0.30,
+    "L5_extreme": 0.30,
     "L4_synthesis": 0.30,
+    "L3_constrained": 0.25,
+    "L2_multistep": 0.15,
 }
 
 
 def _eval_mode_and_req(row: dict[str, Any]) -> tuple[str, bool]:
     t = row.get("task_type", "sympy_translate")
     if t in {"sympy_verify_solution", "sympy_prove_identity"}:
-        return "bool_eq", True
+        return (row.get("eval_mode") or "bool_eq"), True
     if t == "sympy_verify_step":
         return "exact", True
     return row.get("eval_mode", "expr_eq"), False
@@ -230,8 +232,8 @@ def sample_hard_from_train(
         for c_list in by_comp.values():
             rng.shuffle(c_list)
         interleaved: list[dict[str, Any]] = []
-        pattern = ["L3_constrained", "L2_multistep", "L4_synthesis", "L3_constrained", "L2_multistep", "L4_synthesis", "L3_constrained", "L2_multistep", "L4_synthesis", "L3_constrained"]
-        while any(by_comp[c] for c in ("L2_multistep", "L3_constrained", "L4_synthesis")):
+        pattern = ["L5_extreme", "L4_synthesis", "L3_constrained", "L5_extreme", "L4_synthesis", "L3_constrained", "L2_multistep", "L4_synthesis", "L3_constrained", "L5_extreme"]
+        while any(by_comp[c] for c in ("L2_multistep", "L3_constrained", "L4_synthesis", "L5_extreme")):
             progressed = False
             for c in pattern:
                 if by_comp[c]:
@@ -370,8 +372,9 @@ def generate_fresh_llm(
             continue
         dh = dedup_hash(row)
         ph = problem_hash(row)
-        gid = row.get("problem_group_id")
-        if dh in seen_d or ph in seen_p or (gid and str(gid) in excl_groups):
+        # Note: Do NOT filter fresh LLM rows by problem_group_id string because
+        # generate_deepseek_data.py resets sequential `grp_train_00001` IDs on each run.
+        if dh in seen_d or ph in seen_p:
             rejected += 1
             continue
         if verify and not _verify_gold_row(row, timeout_s=timeout_s):
@@ -381,6 +384,7 @@ def generate_fresh_llm(
         seen_p.add(ph)
         out_row = dict(row)
         out_row["id"] = f"dpo_llm_{idx:05d}"
+        out_row["problem_group_id"] = f"grp_dpo_llm_{idx:05d}"
         out_row["seed_source"] = "fresh_llm"
         accepted.append(out_row)
 
@@ -398,8 +402,18 @@ def main() -> None:
     parser.add_argument("--llm-word-ratio", type=float, default=0.40, help="Fraction of fresh LLM prompts dedicated to unseen sympy_word_problem")
     parser.add_argument("--fresh-programmatic", type=int, default=1000, help="Count of fresh unseen programmatic prompts")
     parser.add_argument("--from-train-count", type=int, default=1000, help="Count of hard/diverse prompts sampled from train_v3")
-    parser.add_argument("--train-file", type=Path, default=Path("data/train_v3.jsonl"))
-    parser.add_argument("--exclude-files", type=Path, nargs="*", default=[Path("data/val_v3.jsonl"), Path("data/benchmark_v3.jsonl")])
+    parser.add_argument("--train-file", type=Path, default=Path("data/train_v4_sympy.jsonl"))
+    parser.add_argument(
+        "--exclude-files",
+        type=Path,
+        nargs="*",
+        default=[
+            Path("data/val_v4_sympy.jsonl"),
+            Path("data/benchmark_v3.jsonl"),
+            Path("data/benchmark_v4_hard_open.jsonl"),
+        ],
+    )
+    parser.add_argument("--diverse-prompts", action="store_true", default=True, help="Re-render DPO seeds across N-template pool (structured/headerless/open-ended)")
     parser.add_argument("--views-per-seed", type=int, default=1)
     parser.add_argument("--seed", type=int, default=202601)
     parser.add_argument("--timeout", type=float, default=3.0)
@@ -459,6 +473,21 @@ def main() -> None:
     )
 
     combined = llm_rows + fresh_rows + train_rows
+    if args.diverse_prompts:
+        prng = random.Random(args.seed + 777)
+        for row in combined:
+            if row.get("preserve_prompt") and row.get("prompt"):
+                continue
+            p_txt, p_style = sample_diverse_prompt(
+                row["task_type"],
+                row.get("lang", "en"),
+                row,
+                rng=prng,
+                structured_prob=0.40,
+                headerless_prob=0.30,
+            )
+            row["prompt"] = p_txt
+            row["prompt_style"] = p_style
     random.Random(args.seed).shuffle(combined)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

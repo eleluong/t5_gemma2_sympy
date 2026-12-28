@@ -41,9 +41,13 @@ struct Args {
     #[arg(long, default_value = "auto")]
     dtype: String,
 
-    /// Skip loading the SigLIP vision tower (~800 MB saved for text-only serving).
-    #[arg(long, default_value_t = false)]
+    /// Skip loading the SigLIP vision tower (default true for text-only serving).
+    #[arg(long, default_value_t = true)]
     no_vision: bool,
+
+    /// Opt-in to loading the SigLIP vision tower (overrides --no-vision).
+    #[arg(long, default_value_t = false)]
+    with_vision: bool,
 
     /// Optional stop sequence string (e.g. "###") for early decode termination.
     #[arg(long)]
@@ -235,7 +239,7 @@ fn main() -> anyhow::Result<()> {
         &device,
         LoadOptions {
             compute_type,
-            load_vision: !args.no_vision,
+            load_vision: args.with_vision,
         },
     )
     .with_context(|| format!("failed to load model from {}", args.model_dir.display()))?;

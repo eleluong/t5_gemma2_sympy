@@ -159,7 +159,7 @@ def save_merged_checkpoint(model: Any, tokenizer: Any, out_dir: Path, is_lora: b
     else:
         print(f"Saving full model checkpoint to {out_dir}...")
         merged = model
-    merged.save_pretrained(out_dir, safe_serialization=True)
+    merged.save_pretrained(out_dir)
     tokenizer.save_pretrained(out_dir)
     # Verify expected files for Rust t5gemma2-bench
     for fname in ["config.json", "tokenizer.json"]:
@@ -182,6 +182,18 @@ def evaluate_loss(model: Any, loader: DataLoader, device: torch.device) -> float
             total_steps += 1
     model.train()
     return total_loss / max(1, total_steps)
+
+
+def offload_vision_to_cpu(model: Any) -> int:
+    """Move unused SigLIP vision modules off GPU to CPU (0 MB GPU VRAM for text-only)."""
+    moved = 0
+    for name, mod in model.named_modules():
+        if name.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+            mod.to("cpu")
+            moved += sum(p.numel() for p in mod.parameters())
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return moved
 
 
 def main() -> None:
@@ -279,6 +291,9 @@ def main() -> None:
     print(f"Params: trainable={trainable:,} / total={total:,} ({100.0 * trainable / max(1, total):.2f}%)")
 
     model.to(device=device, dtype=dtype)
+    offloaded_vis = offload_vision_to_cpu(model)
+    if offloaded_vis:
+        print(f"[Text-Only] Offloaded {offloaded_vis:,} vision params to CPU (0 MB GPU VRAM).")
     model.train()
 
     steps_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum))

@@ -185,7 +185,7 @@ async def run_eval(args: argparse.Namespace) -> None:
         if eval_method == "mechanical":
             mech_total += 1
             if task_type in {"sympy_verify_solution", "sympy_prove_identity"}:
-                eval_mode = "bool_eq"
+                eval_mode = gold.get("eval_mode") or "bool_eq"
                 require_sp = True
             elif task_type == "sympy_verify_step":
                 eval_mode = "exact"

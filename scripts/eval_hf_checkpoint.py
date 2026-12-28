@@ -49,6 +49,9 @@ def main() -> None:
     print(f"Loading {args.model} on {device} ({dtype})...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForSeq2SeqLM.from_pretrained(args.model, dtype=dtype).to(device)
+    for _n, _m in model.named_modules():
+        if _n.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+            _m.to("cpu")
     model.eval()
 
     rows = load_jsonl(args.tasks)

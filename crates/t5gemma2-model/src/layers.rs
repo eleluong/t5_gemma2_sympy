@@ -430,10 +430,26 @@ pub fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
         .reshape((b, n_kv * n_rep, l, d))
 }
 
+/// Optional sliding-window bounds `(window_size_left, window_size_right)` for FlashAttention.
+///
+/// Matches FlashAttention-2 semantics: query `q` attends to key `k` iff
+/// `q - k <= left` (when `left` is `Some`) and `k - q <= right` (when `right` is `Some`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingWindow {
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+}
+
 /// Scaled dot-product attention with optional `attn_logit_softcapping`,
 /// additive attention mask (`[B, 1, Q, K]`), and F32 softmax stability.
 ///
-/// Uses `candle_nn::ops::sdpa` on CUDA/Metal when `softcap` is `None`.
+/// Dispatches to:
+/// - **CUDA (`--features flash-attn`)**: `candle-flash-attn` (FlashAttention-2, native GQA,
+///   `head_dim <= 256`, `F16`/`BF16`, softcap, and sliding window).
+/// - **Apple Silicon Metal (`--features metal`)**: `candle_nn::ops::sdpa` (MLX `steel_attention`
+///   FlashAttention for `q_len > 8` with arbitrary 4D masks, and `sdpa_vector` / `sdpa_vector_2pass`
+///   FlashDecoding for unmasked `q_len == 1`, both with native GQA and `head_dim` up to 256).
+/// - **Fallback (CPU / unsupported shapes/masks)**: native matmul with F32 softmax stability.
 pub fn attention_forward(
     q: &Tensor,
     k: &Tensor,
@@ -443,42 +459,121 @@ pub fn attention_forward(
     softcap: Option<f64>,
     n_rep: usize,
 ) -> Result<Tensor> {
+    attention_forward_with_window(q, k, v, attn_mask, None, scaling, softcap, n_rep)
+}
+
+/// Scaled dot-product attention with optional FlashAttention sliding-window metadata.
+///
+/// When `window` is `Some`, it indicates that `attn_mask` (if provided) encodes *only* that
+/// sliding-window pattern (no arbitrary padding), allowing CUDA FlashAttention-2 to execute
+/// directly with `window_size_left`/`window_size_right` without materializing a dense mask.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_forward_with_window(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attn_mask: Option<&Tensor>,
+    window: Option<SlidingWindow>,
+    scaling: f64,
+    softcap: Option<f64>,
+    n_rep: usize,
+) -> Result<Tensor> {
     let (b, q_heads, q_len, head_dim) = q.dims4()?;
     let k_len = k.dim(2)?;
-    let k = repeat_kv(k, n_rep)?;
-    let v = repeat_kv(v, n_rep)?;
 
-    // Fast path: Candle's native SDPA kernel on GPU when head_dim <= 128 and no softcap.
-    // Note: T5Gemma 2 uses head_dim=256, which exceeds Candle Metal SDPA's 128 limit,
-    // so it falls through to the native GPU matmul + F32 softmax path below.
-    let can_use_sdpa = softcap.is_none()
-        && !q.device().is_cpu()
-        && head_dim <= 128
-        && matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32);
-    if can_use_sdpa {
-        let mask_expanded = match attn_mask {
-            Some(m) => {
-                let m = if m.dtype() != q.dtype() {
-                    m.to_dtype(q.dtype())?
-                } else {
-                    m.clone()
-                };
-                Some(m.broadcast_as((b, q_heads, q_len, k_len))?.contiguous()?)
-            }
-            None => None,
-        };
-        return sdpa(
-            &q.contiguous()?,
-            &k.contiguous()?,
-            &v.contiguous()?,
-            mask_expanded.as_ref(),
-            false,
-            scaling as f32,
-            1.0,
-        );
+    // 1. CUDA FlashAttention-2 fast path (`candle-flash-attn`).
+    // Supports F16/BF16, head_dim <= 256 (multiple of 8), native GQA, softcap, and sliding window.
+    #[cfg(feature = "flash-attn")]
+    {
+        let can_use_cuda_flash = q.device().is_cuda()
+            && matches!(q.dtype(), DType::F16 | DType::BF16)
+            && head_dim <= 256
+            && head_dim % 8 == 0
+            && (attn_mask.is_none() || window.is_some());
+        if can_use_cuda_flash {
+            let (window_size_left, window_size_right) = match window {
+                Some(w) => (w.left, w.right),
+                None => (None, None),
+            };
+            // `candle-flash-attn` expects `[B, L, H, D]` with contiguous last dimension.
+            let q_fa = q.transpose(1, 2)?.contiguous()?;
+            let k_fa = k.transpose(1, 2)?.contiguous()?;
+            let v_fa = v.transpose(1, 2)?.contiguous()?;
+            let op = candle_flash_attn::FlashAttn {
+                softmax_scale: scaling as f32,
+                alibi_slopes: None,
+                window_size_left,
+                window_size_right,
+                softcap: softcap.map(|c| c as f32),
+            };
+            let out = q_fa.apply_op3(&k_fa, &v_fa, op)?;
+            return out.transpose(1, 2);
+        }
+    }
+    #[cfg(not(feature = "flash-attn"))]
+    let _ = window;
+
+    // 2. Apple Silicon Metal FlashAttention / FlashDecoding fast path (`candle_nn::ops::sdpa`).
+    // Uses MLX `steel_attention` (full FlashAttention, q_len > 8, supports masks & head_dim up to 256)
+    // and `sdpa_vector` / `sdpa_vector_2pass` (FlashDecoding, unmasked q_len == 1, supports softcap).
+    // Both paths handle GQA natively without `repeat_kv`.
+    if q.device().is_metal()
+        && matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        && q_len <= k_len
+    {
+        let can_use_metal_vector = q_len == 1
+            && attn_mask.is_none()
+            && matches!(head_dim, 32 | 64 | 96 | 128 | 256);
+        // `steel_attention` with `head_dim == 256` in F32 needs 53,760 B of threadgroup memory,
+        // exceeding Apple Silicon's 32,768 B limit; F16/BF16 uses half (~26 KB) and fits cleanly.
+        let full_dtype_fits_smem =
+            head_dim <= 128 || matches!(q.dtype(), DType::F16 | DType::BF16);
+        let can_use_metal_full = q_len > 8
+            && softcap.is_none()
+            && full_dtype_fits_smem
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256);
+
+        if can_use_metal_vector {
+            let softcapping = softcap.unwrap_or(1.0) as f32;
+            return sdpa(
+                &q.contiguous()?,
+                &k.contiguous()?,
+                &v.contiguous()?,
+                None,
+                false,
+                scaling as f32,
+                softcapping,
+            );
+        }
+
+        if can_use_metal_full {
+            let mask_expanded = match attn_mask {
+                Some(m) => {
+                    let m = if m.dtype() != q.dtype() {
+                        m.to_dtype(q.dtype())?
+                    } else {
+                        m.clone()
+                    };
+                    // Broadcast `[B, 1, Q, K]` -> `[B, H, Q, K]` with stride 0 on head dim (zero-copy).
+                    Some(m.broadcast_as((b, q_heads, q_len, k_len))?)
+                }
+                None => None,
+            };
+            return sdpa(
+                &q.contiguous()?,
+                &k.contiguous()?,
+                &v.contiguous()?,
+                mask_expanded.as_ref(),
+                false,
+                scaling as f32,
+                1.0,
+            );
+        }
     }
 
-    // Native matmul path (GPU Tensor Cores / Metal GEMM for QK^T & PV, F32 softmax for stability).
+    // 3. Fallback native matmul path (CPU, small q_len with mask, or unsupported head_dim/dtype).
+    let k = repeat_kv(k, n_rep)?;
+    let v = repeat_kv(v, n_rep)?;
     let orig_dtype = q.dtype();
     let mut scores = (q
         .contiguous()?

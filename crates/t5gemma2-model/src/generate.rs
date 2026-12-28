@@ -413,18 +413,19 @@ pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Res
     let top_p = cfg.top_p.filter(|&p| p > 0.0 && p < 1.0).map(|p| p as f32);
     let top_k = cfg.top_k.filter(|&k| k > 0 && k < vocab);
 
-    let masked_scaled = if top_p.is_none() && top_k.is_none() {
-        scaled
+    let final_mask = if top_p.is_none() && top_k.is_none() {
+        None
     } else {
         let probs = candle_nn::ops::softmax_last_dim(&scaled)?;
         let p_max = probs.max_keepdim(D::Minus1)?; // [B, 1]
         let zeros_bv = probs.zeros_like()?;
+        let min_tau = Tensor::from_vec(vec![1e-7f32; b], (b, 1), device)?;
 
         let tau_p = if let Some(p_thresh) = top_p {
             let top_p_t = Tensor::from_vec(vec![p_thresh; b], (b, 1), device)?;
             let mut lo = Tensor::zeros((b, 1), DType::F32, device)?;
             let mut hi = p_max.clone();
-            for _ in 0..10 {
+            for _ in 0..16 {
                 let mid = ((&lo + &hi)? * 0.5)?;
                 let mask = probs.ge(&mid.broadcast_as((b, vocab))?)?;
                 let mass = mask.where_cond(&probs, &zeros_bv)?.sum_keepdim(D::Minus1)?;
@@ -432,7 +433,7 @@ pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Res
                 lo = cond.where_cond(&mid, &lo)?;
                 hi = cond.where_cond(&hi, &mid)?;
             }
-            Some(lo)
+            Some(lo.maximum(&min_tau)?)
         } else {
             None
         };
@@ -441,7 +442,7 @@ pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Res
             let k_t = Tensor::from_vec(vec![k as f32; b], (b, 1), device)?;
             let mut lo = Tensor::zeros((b, 1), DType::F32, device)?;
             let mut hi = p_max.clone();
-            for _ in 0..10 {
+            for _ in 0..16 {
                 let mid = ((&lo + &hi)? * 0.5)?;
                 let mask = probs.ge(&mid.broadcast_as((b, vocab))?)?;
                 let count = mask.to_dtype(DType::F32)?.sum_keepdim(D::Minus1)?;
@@ -449,7 +450,7 @@ pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Res
                 lo = cond.where_cond(&mid, &lo)?;
                 hi = cond.where_cond(&hi, &mid)?;
             }
-            Some(hi.minimum(&p_max)?)
+            Some(hi.maximum(&min_tau)?.minimum(&p_max)?)
         } else {
             None
         };
@@ -461,14 +462,23 @@ pub fn sample_batch_on_device(logits_2d: &Tensor, cfg: &GenerationConfig) -> Res
             (None, None) => unreachable!(),
         };
 
-        let final_mask = probs.ge(&tau.broadcast_as((b, vocab))?)?;
-        let neg_inf = (&zeros_bv + (-1e9f64))?;
-        final_mask.where_cond(&scaled, &neg_inf)?
+        Some(probs.ge(&tau.broadcast_as((b, vocab))?)?)
     };
 
-    let u = Tensor::rand(1e-6f32, 1.0f32, (b, vocab), device)?;
+    // Keep u strictly inside (0, 1) so Gumbel noise -ln(-ln(u)) is always finite (never +inf),
+    // and apply top-p/top-k masking AFTER adding Gumbel noise so masked tokens can never win.
+    let u = Tensor::rand(1e-6f32, 1.0f32 - 1e-6f32, (b, vocab), device)?
+        .clamp(1e-6f32, 1.0f32 - 1e-6f32)?;
     let gumbel = u.log()?.neg()?.log()?.neg()?;
-    (masked_scaled + gumbel)?
+    let noisy = (&scaled + &gumbel)?;
+    let scores = match final_mask {
+        Some(mask) => {
+            let neg_inf = (noisy.zeros_like()? + (-1e30f64))?;
+            mask.where_cond(&noisy, &neg_inf)?
+        }
+        None => noisy,
+    };
+    scores
         .argmax(D::Minus1)?
         .to_device(&Device::Cpu)?
         .to_vec1::<u32>()

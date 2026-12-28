@@ -100,7 +100,7 @@ impl T5Gemma2ForConditionalGeneration {
             device,
             LoadOptions {
                 compute_type,
-                load_vision: true,
+                load_vision: false,
             },
         )
     }

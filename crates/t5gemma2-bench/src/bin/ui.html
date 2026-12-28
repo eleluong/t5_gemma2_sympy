@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>T5Gemma 2 SymPy — Rust Engine UI</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #161a24;
+      --panel-2: #1c2230;
+      --border: #2a3142;
+      --text: #e6e9f2;
+      --muted: #9aa3b8;
+      --accent: #6aa2ff;
+      --accent-2: #4f86f7;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    label {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    select, input[type="number"], input[type="text"], textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: var(--sans);
+      font-size: 13px;
+      outline: none;
+    }
+    select:focus, input:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+    textarea {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      min-height: 220px;
+      resize: vertical;
+      width: 100%;
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #222a3b;
+    }
+    button.primary {
+      background: var(--accent-2);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    textarea.output {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      min-height: 220px;
+      max-height: 460px;
+      resize: vertical;
+      width: 100%;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .stat {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    .stat .k { font-size: 11px; color: var(--muted); }
+    .stat .v { font-size: 14px; font-family: var(--mono); font-weight: 600; margin-top: 2px; }
+    .sympy-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      display: none;
+    }
+    .sympy-box.show { display: block; }
+    .sympy-box.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); }
+    .sympy-box.err { border-color: rgba(248, 113, 113, 0.45); color: var(--err); }
+    .hint { font-size: 11.5px; color: var(--muted); }
+    .full-width { grid-column: 1 / -1; }
+    .history-item {
+      border-top: 1px solid var(--border);
+      padding: 8px 0;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+    }
+    .history-item:first-child { border-top: none; }
+    .history-item code {
+      font-family: var(--mono);
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 65%;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>T5Gemma 2 SymPy</h1>
+      <span class="badge" id="model-badge">loading...</span>
+    </div>
+    <div class="row">
+      <span class="badge ok" id="status-badge">ready</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="row" style="justify-content: space-between;">
+        <h2>Prompt</h2>
+        <span class="hint">Sent directly as typed</span>
+      </div>
+
+      <div class="presets" id="presets"></div>
+
+      <textarea id="prompt" placeholder="Type your prompt here..."></textarea>
+
+      <div class="row">
+        <label>max_new_tokens
+          <input id="max-tokens" type="number" min="1" max="512" value="192" style="width:90px;" />
+        </label>
+        <label>top_p (0 = greedy)
+          <input id="top-p" type="number" min="0" max="1" step="0.05" value="0.0" style="width:90px;" />
+        </label>
+        <label>stop
+          <input id="stop" type="text" placeholder="optional" style="width:100px;" />
+        </label>
+      </div>
+
+      <div class="row">
+        <button class="primary" id="btn-run">Generate (Cmd/Ctrl+Enter)</button>
+        <button id="btn-clear">Clear</button>
+        <span class="hint" id="run-hint"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content: space-between;">
+        <h2>Output</h2>
+        <div class="row">
+          <button id="btn-copy">Copy</button>
+          <button id="btn-sympy">Run SymPy</button>
+        </div>
+      </div>
+
+      <textarea class="output" id="output" placeholder="(output will appear here — editable, Cmd/Ctrl+Enter to Run SymPy)"></textarea>
+
+      <div class="sympy-box" id="sympy-box"></div>
+
+      <div class="stats">
+        <div class="stat"><div class="k">Speed</div><div class="v" id="st-tps">—</div></div>
+        <div class="stat"><div class="k">Tokens (in / out)</div><div class="v" id="st-tok">—</div></div>
+        <div class="stat"><div class="k">TTFT / Total</div><div class="v" id="st-lat">—</div></div>
+        <div class="stat"><div class="k">Encode</div><div class="v" id="st-enc">—</div></div>
+        <div class="stat"><div class="k">Decode</div><div class="v" id="st-dec">—</div></div>
+        <div class="stat"><div class="k">EOS stop</div><div class="v" id="st-eos">—</div></div>
+      </div>
+    </section>
+
+    <section class="card full-width" id="history-card" style="display:none;">
+      <h2>Recent Runs</h2>
+      <div id="history"></div>
+    </section>
+  </main>
+
+  <script>
+    const EXAMPLES = [
+      {
+        label: "Solve (EN)",
+        text: "Write SymPy code to solve the quadratic equation 2*x**2 - 7*x + 3 = 0 for real values of x."
+      },
+      {
+        label: "Integral (EN)",
+        text: "Write SymPy code to compute the indefinite integral of f(t) = (5*t**2 - 9*t + 3) / t with respect to t."
+      },
+      {
+        label: "Solve (VI)",
+        text: "Viết mã SymPy giải hệ phương trình: x + 2*y = 5 và 3*x - y = 1."
+      },
+      {
+        label: "Verify (EN)",
+        text: "Verify the proposed solution using SymPy and set result = True if correct, else False.\n\nProblem:\nSolve 2x^2 - 6x + 5 = 0 for real x.\n\nProposed Solution:\nUsing quadratic formula, discriminant is 36 - 40 = 4, so roots are x = 1 and x = 2."
+      },
+      {
+        label: "Fix (EN)",
+        text: "Fix the buggy SymPy code so it correctly solves the problem.\n\nProblem:\nSolve 5*u - 3 = 15 for u.\n\nBuggy code:\nimport sympy as sp\nu = sp.Symbol('u')\neq = sp.Eq(5u - 3, 15)\nresult = sp.solve(eq, u)"
+      },
+      {
+        label: "Explain (VI)",
+        text: "Giải thích ngắn gọn đoạn mã SymPy sau tính gì:\n\nimport sympy as sp\nx = sp.Symbol('x')\nf = sp.sin(x) * sp.exp(x)\nresult = sp.diff(f, x)"
+      }
+    ];
+
+    const $ = id => document.getElementById(id);
+    const history = [];
+
+    async function loadHealth() {
+      try {
+        const res = await fetch("/api/health");
+        const d = await res.json();
+        $("model-badge").textContent = `${d.device} | ${d.dtype}/${d.quant_mode} | ${d.gpu_weight_mb.toFixed(0)} MB`;
+        $("status-badge").textContent = `ready (${d.load_ms.toFixed(0)} ms load)`;
+      } catch (e) {
+        $("model-badge").textContent = "offline";
+        $("status-badge").textContent = "error";
+      }
+    }
+
+    async function runGenerate() {
+      const fullPrompt = $("prompt").value.trim();
+      if (!fullPrompt) return;
+      $("btn-run").disabled = true;
+      $("run-hint").textContent = "Running on Rust engine...";
+      $("sympy-box").className = "sympy-box";
+      try {
+        const topPVal = parseFloat($("top-p").value);
+        const useTopP = !Number.isNaN(topPVal) && topPVal > 0.0;
+        const body = {
+          prompt: fullPrompt,
+          max_new_tokens: parseInt($("max-tokens").value, 10) || 192,
+          temperature: useTopP ? 1.0 : 0.0,
+          top_p: useTopP ? Math.min(1.0, topPVal) : null,
+          stop: $("stop").value.trim() || null
+        };
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const d = await res.json();
+        if (!res.ok) {
+          $("output").value = "Error: " + (d.error || res.statusText);
+          return;
+        }
+        $("output").value = d.output || "";
+        $("st-tps").textContent = `${d.decode_tok_per_sec.toFixed(1)} tok/s`;
+        $("st-tok").textContent = `${d.input_tokens} / ${d.output_tokens}`;
+        $("st-lat").textContent = `${d.ttft_ms.toFixed(0)} / ${d.total_ms.toFixed(0)} ms`;
+        $("st-enc").textContent = `${d.encode_ms.toFixed(1)} ms`;
+        $("st-dec").textContent = `${d.decode_ms.toFixed(1)} ms`;
+        $("st-eos").textContent = d.stopped_on_eos ? "yes" : "max_tok";
+        $("run-hint").textContent = "";
+
+        history.unshift({
+          prompt: fullPrompt.replace(/\s+/g, " ").slice(0, 110),
+          tps: d.decode_tok_per_sec.toFixed(1),
+          total: d.total_ms.toFixed(0)
+        });
+        if (history.length > 8) history.pop();
+        renderHistory();
+      } catch (e) {
+        $("output").value = "Request failed: " + e.message;
+        $("run-hint").textContent = "";
+      } finally {
+        $("btn-run").disabled = false;
+      }
+    }
+
+    async function runSympy() {
+      const code = $("output").value.trim();
+      if (!code) return;
+      const box = $("sympy-box");
+      box.className = "sympy-box show";
+      box.textContent = "Running SymPy...";
+      try {
+        const res = await fetch("/api/run-sympy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code })
+        });
+        const d = await res.json();
+        if (d.ok) {
+          box.className = "sympy-box show ok";
+          box.textContent = `result = ${d.result}` + (d.stdout ? `\nstdout:\n${d.stdout}` : "");
+        } else {
+          box.className = "sympy-box show err";
+          box.textContent = `Error: ${d.error}`;
+        }
+      } catch (e) {
+        box.className = "sympy-box show err";
+        box.textContent = `Error: ${e.message}`;
+      }
+    }
+
+    function renderHistory() {
+      if (!history.length) return;
+      $("history-card").style.display = "flex";
+      $("history").innerHTML = history.map(h =>
+        `<div class="history-item"><code>${escapeHtml(h.prompt)}</code><span>${h.tps} tok/s · ${h.total} ms</span></div>`
+      ).join("");
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    const presetsEl = $("presets");
+    EXAMPLES.forEach(ex => {
+      const btn = document.createElement("button");
+      btn.textContent = ex.label;
+      btn.onclick = () => {
+        $("prompt").value = ex.text;
+        $("prompt").focus();
+      };
+      presetsEl.appendChild(btn);
+    });
+
+    $("btn-run").onclick = runGenerate;
+    $("btn-clear").onclick = () => {
+      $("prompt").value = "";
+      $("output").value = "";
+      $("sympy-box").className = "sympy-box";
+    };
+    $("btn-copy").onclick = async () => {
+      await navigator.clipboard.writeText($("output").value);
+      $("btn-copy").textContent = "Copied!";
+      setTimeout(() => { $("btn-copy").textContent = "Copy"; }, 1200);
+    };
+    $("btn-sympy").onclick = runSympy;
+    $("prompt").addEventListener("keydown", e => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        runGenerate();
+      }
+    });
+    $("output").addEventListener("keydown", e => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        runSympy();
+      }
+    });
+
+    // Seed with first example
+    $("prompt").value = EXAMPLES[0].text;
+    loadHealth();
+  </script>
+</body>
+</html>

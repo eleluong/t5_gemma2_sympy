@@ -104,7 +104,7 @@ def make_system_prompt() -> str:
         "2. Define all symbols explicitly with `sp.Symbol(...)` or `sp.symbols(...)` (use `real=True` or `positive=True` when domain requires).\n"
         "3. Use `**` for exponentiation (NEVER `^` in valid SymPy code), explicit `*` for multiplication, and `sp.Rational(p, q)` instead of bare float fractions like `1/3`.\n"
         "4. Assign the final answer to a variable named `result` (do NOT call `print(...)`).\n"
-        "5. Be concise (prefer 3-14 lines, zero `#` comments), self-contained, and execute in < 1 second without plotting or I/O.\n"
+        "5. Be concise (prefer 3-14 lines for L1-L3, up to 30 lines for L4-L5 multi-stage problems; zero `#` comments), self-contained, and execute in < 3 seconds without plotting or I/O.\n"
         "6. NEVER include meta-commentary referencing prompts, `expected_repr`, verification formats, or evaluation scripts.\n"
         "When language is `vi`, write natural, accurate Vietnamese mathematical text (with proper diacritics). "
         "When language is `en`, write clear English mathematical text."
@@ -899,7 +899,7 @@ def main() -> None:
     parser.add_argument("--tasks", nargs="*", default=None, help="Optional subset of task types")
     parser.add_argument("--topics", nargs="*", default=None, help="Optional subset of topics (e.g. uni_ode uni_linear_algebra)")
     parser.add_argument("--level", choices=["k12_middle", "k12_high", "university"], default=None)
-    parser.add_argument("--complexity", choices=["L1_direct", "L2_multistep", "L3_constrained", "L4_synthesis"], default=None)
+    parser.add_argument("--complexity", choices=["L1_direct", "L2_multistep", "L3_constrained", "L4_synthesis", "L5_extreme"], default=None)
     parser.add_argument("--max-skeleton-repeats", type=int, default=15, help="Cap identical AST skeletons per (task, topic); 0 disables")
     parser.add_argument("--check-token-len", action="store_true", help="Drop rows exceeding tokenizer lengths")
     parser.add_argument("--tokenizer-model", type=str, default="google/t5gemma-2-270m-270m")

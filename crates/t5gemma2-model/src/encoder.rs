@@ -6,8 +6,8 @@ use candle_nn::VarBuilder;
 use crate::config::{LayerType, T5Gemma2EncoderConfig, T5Gemma2TextConfig};
 use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
 use crate::layers::{
-    apply_rotary_pos_emb, attention_forward, T5Gemma2Mlp, T5Gemma2RmsNorm,
-    T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
+    apply_rotary_pos_emb, attention_forward_with_window, SlidingWindow, T5Gemma2Mlp,
+    T5Gemma2RmsNorm, T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
 };
 use crate::masks::build_encoder_masks;
 use crate::quant::{LinearLayer, QuantMode};
@@ -95,6 +95,7 @@ impl T5Gemma2SelfAttention {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        window: Option<SlidingWindow>,
         hook: &mut H,
     ) -> Result<Tensor> {
         let (b, l, _) = xs.dims3()?;
@@ -123,7 +124,16 @@ impl T5Gemma2SelfAttention {
 
         let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
         let attn = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::AttnCore, || {
-            attention_forward(&q, &k, &v, mask, self.scaling, self.softcap, self.num_kv_groups)
+            attention_forward_with_window(
+                &q,
+                &k,
+                &v,
+                mask,
+                window,
+                self.scaling,
+                self.softcap,
+                self.num_kv_groups,
+            )
         })?;
         let out = attn
             .transpose(1, 2)?
@@ -195,13 +205,14 @@ impl T5Gemma2EncoderLayer {
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
+        window: Option<SlidingWindow>,
         hook: &mut H,
     ) -> Result<Tensor> {
         let is_sliding = Some(self.layer_type.is_sliding());
         let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PreAttnNorm, || {
             self.pre_self_attn_layernorm.forward(xs)
         })?;
-        let h = self.self_attn.forward_with_hook(&h, cos, sin, mask, hook)?;
+        let h = self.self_attn.forward_with_hook(&h, cos, sin, mask, window, hook)?;
         let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PostAttnNorm, || {
             self.post_self_attn_layernorm.forward(&h)
         })?;
@@ -313,14 +324,42 @@ impl T5Gemma2TextEncoder {
         hook: &mut H,
     ) -> Result<Tensor> {
         let (b, l, _) = inputs_embeds.dims3()?;
-        let masks = build_encoder_masks(
-            attention_mask,
-            b,
-            l,
-            self.config.sliding_window,
-            inputs_embeds.dtype(),
-            inputs_embeds.device(),
-        )?;
+        let has_padding = attention_mask
+            .map(|rows| rows.iter().any(|r| r.iter().any(|&m| m == 0)))
+            .unwrap_or(false);
+        let sliding_window_bounds = if !has_padding {
+            self.config.sliding_window.map(|w| {
+                let left_w = (w + 1) / 2;
+                let right_w = w / 2 + 1;
+                SlidingWindow {
+                    left: Some(left_w.saturating_sub(1)),
+                    right: Some(right_w.saturating_sub(1)),
+                }
+            })
+        } else {
+            None
+        };
+        let cuda_flash_handles_masks = cfg!(feature = "flash-attn")
+            && !has_padding
+            && inputs_embeds.device().is_cuda()
+            && matches!(inputs_embeds.dtype(), DType::F16 | DType::BF16)
+            && self.config.head_dim <= 256
+            && self.config.head_dim % 8 == 0;
+        let masks = if cuda_flash_handles_masks {
+            crate::masks::EncoderAttentionMasks {
+                full: None,
+                sliding: None,
+            }
+        } else {
+            build_encoder_masks(
+                attention_mask,
+                b,
+                l,
+                self.config.sliding_window,
+                inputs_embeds.dtype(),
+                inputs_embeds.device(),
+            )?
+        };
 
         let mut rope_cache: HashMap<LayerType, (Tensor, Tensor)> = HashMap::new();
         for lt in self.config.resolved_layer_types() {
@@ -337,11 +376,11 @@ impl T5Gemma2TextEncoder {
         let mut h = inputs_embeds.clone();
         for layer in &self.layers {
             let (cos, sin) = &rope_cache[&layer.layer_type];
-            let mask = match layer.layer_type {
-                LayerType::FullAttention => masks.full.as_ref(),
-                LayerType::SlidingAttention => masks.sliding.as_ref(),
+            let (mask, window) = match layer.layer_type {
+                LayerType::FullAttention => (masks.full.as_ref(), None),
+                LayerType::SlidingAttention => (masks.sliding.as_ref(), sliding_window_bounds),
             };
-            h = layer.forward_with_hook(&h, cos, sin, mask, hook)?;
+            h = layer.forward_with_hook(&h, cos, sin, mask, window, hook)?;
         }
         trace_tensor_op(hook, "encoder", None, None, OpKind::FinalNorm, || {
             self.norm.forward(&h)

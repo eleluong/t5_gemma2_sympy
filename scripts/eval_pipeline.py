@@ -98,7 +98,7 @@ def build_repair_prompt(row: dict[str, Any], failing_code: str, error_msg: str, 
 def eval_mode_for_row(row: dict[str, Any]) -> tuple[str, bool]:
     task_type = row.get("task_type", "sympy_solve")
     if task_type in {"sympy_verify_solution", "sympy_prove_identity"}:
-        return "bool_eq", True
+        return (row.get("eval_mode") or "bool_eq"), True
     if task_type == "sympy_verify_step":
         return "exact", True
     return row.get("eval_mode", "expr_eq"), False
@@ -156,6 +156,9 @@ def main() -> None:
         print(f"Loading {args.model} on {device} ({dtype}) | mode=composed_verify | tasks={len(vrows)}")
         tokenizer = AutoTokenizer.from_pretrained(args.model)
         model = AutoModelForSeq2SeqLM.from_pretrained(args.model, dtype=dtype).to(device)
+        for _n, _m in model.named_modules():
+            if _n.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+                _m.to("cpu")
         model.eval()
 
         mono_ok = comp_ok = comp_exec = 0
@@ -206,6 +209,9 @@ def main() -> None:
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForSeq2SeqLM.from_pretrained(args.model, dtype=dtype).to(device)
+    for _n, _m in model.named_modules():
+        if _n.split(".")[-1] in ("vision_tower", "multi_modal_projector", "vision_model"):
+            _m.to("cpu")
     model.eval()
 
     by_task = defaultdict(lambda: {"n": 0, "p1_exec": 0, "p1_pass": 0, "pipe_exec": 0, "pipe_pass": 0, "repaired": 0})

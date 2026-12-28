@@ -560,7 +560,7 @@ impl Default for LoadOptions {
     fn default() -> Self {
         Self {
             compute_type: ComputeType::Auto,
-            load_vision: true,
+            load_vision: false,
         }
     }
 }
