@@ -191,7 +191,58 @@ def run_all() -> None:
         expected_verdict="DEFINITE_FAIL",
     )
 
-    print("ALL 21 SYMPY VERIFIER UNIT TESTS PASSED!")
+    assert_fail(
+        "anti_shortcut_trivial_eq_hardcode",
+        "import sympy as sp\nt, v = sp.symbols('t v', real=True)\neq = sp.Eq(v, 20)\nsols = sp.solve(eq, v)\nvalid_vs = [sol for sol in sols if sol > 0]\nresult = valid_vs[0]",
+        "20",
+        eval_mode="expr_eq",
+        require_sympy_verify=True,
+        expected_verdict="DEFINITE_FAIL",
+    )
+    assert_fail(
+        "anti_shortcut_tautology_jacobian_sub",
+        "import sympy as sp\nu, v, m, n = sp.symbols('u v m n', real=True)\nx = m*u + 11*v\ny = 14*u + n*v\njx = sp.diff(x, u)\njy = sp.diff(y, v)\nresult = bool(sp.expand(jx * jy - jy * jx) == 0)",
+        "True",
+        eval_mode="bool_eq",
+        require_sympy_verify=True,
+        expected_verdict="DEFINITE_FAIL",
+    )
+    assert_pass(
+        "anti_shortcut_legit_system_with_one_simple_eq",
+        "import sympy as sp\nx, y = sp.symbols('x y')\neq1 = sp.Eq(x + 2*y, 10)\neq2 = sp.Eq(y, 3)\nsol = sp.solve([eq1, eq2], (x, y))\nresult = sol[x]",
+        "4",
+        eval_mode="expr_eq",
+        require_sympy_verify=True,
+    )
+
+    # 11. Behavioral counterfactual flip test (catches arbitrary tautologies without regexes)
+    assert_fail(
+        "counterfactual_sneaky_expand_tautology",
+        "import sympy as sp\nx = sp.Symbol('x')\nf = x**2 + 3*x + 5\nresult = bool(sp.simplify(f - sp.expand(f)) == 0)",
+        "True",
+        eval_mode="bool_eq",
+        require_sympy_verify=True,
+        check_counterfactual=True,
+        expected_verdict="DEFINITE_FAIL",
+    )
+    assert_pass(
+        "counterfactual_legit_algebraic_identity",
+        "import sympy as sp\nx = sp.Symbol('x')\nlhs = (x + 1)**2\nrhs = x**2 + 2*x + 1\nresult = bool(sp.simplify(lhs - rhs) == 0)",
+        "True",
+        eval_mode="bool_eq",
+        require_sympy_verify=True,
+        check_counterfactual=True,
+    )
+    assert_pass(
+        "counterfactual_legit_pure_symbolic_trig_identity",
+        "import sympy as sp\nx = sp.Symbol('x')\nlhs = sp.tan(x)\nrhs = sp.sin(x) / sp.cos(x)\nresult = bool(sp.simplify(lhs - rhs) == 0)",
+        "True",
+        eval_mode="bool_eq",
+        require_sympy_verify=True,
+        check_counterfactual=True,
+    )
+
+    print("ALL 27 SYMPY VERIFIER UNIT TESTS PASSED!")
 
 
 if __name__ == "__main__":

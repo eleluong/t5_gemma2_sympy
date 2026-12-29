@@ -305,12 +305,24 @@ def compute_dpo_batch_loss(
     ref_ch = batch["ref_chosen_logp"].to(device)
     ref_rj = batch["ref_rejected_logp"].to(device)
 
+    ch_mask = (ch != -100).float()
+    rj_mask = (rj != -100).float()
+    avg_target_tokens = 0.5 * (ch_mask.sum(dim=-1).clamp(min=1.0) + rj_mask.sum(dim=-1).clamp(min=1.0))
+
     pi_ch, ch_nll = seq_logps_and_nll(model, inp, mask, ch, length_normalize=length_normalize)
     pi_rj, _ = seq_logps_and_nll(model, inp, mask, rj, length_normalize=length_normalize)
 
-    chosen_rewards = beta * (pi_ch - ref_ch)
-    rejected_rewards = beta * (pi_rj - ref_rj)
+    ch_diff = pi_ch - ref_ch
+    rj_diff = pi_rj - ref_rj
+    chosen_rewards = beta * ch_diff
+    rejected_rewards = beta * rj_diff
     reward_margins = chosen_rewards - rejected_rewards
+
+    beta_safe = max(abs(beta), 1e-12)
+    if length_normalize:
+        margin_per_token = reward_margins / beta_safe
+    else:
+        margin_per_token = (reward_margins / beta_safe) / avg_target_tokens
 
     dpo_loss = -F.logsigmoid(reward_margins).mean()
     sft_loss = ch_nll.mean()
@@ -322,8 +334,11 @@ def compute_dpo_batch_loss(
         "sft_loss": float(sft_loss.detach().item()),
         "reward_acc": float((reward_margins > 0).float().mean().detach().item()),
         "reward_margin": float(reward_margins.mean().detach().item()),
+        "margin_per_token": float(margin_per_token.mean().detach().item()),
         "chosen_reward": float(chosen_rewards.mean().detach().item()),
         "rejected_reward": float(rejected_rewards.mean().detach().item()),
+        "abs_pi_ref_ch": float(ch_diff.abs().mean().detach().item()),
+        "abs_pi_ref_rj": float(rj_diff.abs().mean().detach().item()),
     }
     return total_loss, metrics
 
@@ -449,13 +464,15 @@ def main() -> None:
 
     train_ds = Seq2SeqDPODataset(train_rows, tokenizer, args.max_input_len, args.max_target_len)
     val_ds = Seq2SeqDPODataset(val_rows, tokenizer, args.max_input_len, args.max_target_len) if val_rows else None
+    avg_ch_tokens = 0.0
+    avg_rj_tokens = 0.0
     if train_ds.samples:
-        avg_ch = sum(len(s["chosen_labels"]) for s in train_ds.samples) / len(train_ds.samples)
-        avg_rj = sum(len(s["rejected_labels"]) for s in train_ds.samples) / len(train_ds.samples)
+        avg_ch_tokens = sum(len(s["chosen_labels"]) for s in train_ds.samples) / len(train_ds.samples)
+        avg_rj_tokens = sum(len(s["rejected_labels"]) for s in train_ds.samples) / len(train_ds.samples)
         ch_gt = 100.0 * sum(1 for s in train_ds.samples if len(s["chosen_labels"]) > len(s["rejected_labels"])) / len(train_ds.samples)
         print(
             f"Loaded DPO pairs: train={len(train_ds)} | val={len(val_ds) if val_ds else 0} | "
-            f"tok_len chosen={avg_ch:.1f} vs rejected={avg_rj:.1f} (chosen>rej={ch_gt:.1f}%)"
+            f"tok_len chosen={avg_ch_tokens:.1f} vs rejected={avg_rj_tokens:.1f} (chosen>rej={ch_gt:.1f}%)"
         )
     else:
         print(f"Loaded DPO pairs: train={len(train_ds)} | val={len(val_ds) if val_ds else 0}")
@@ -545,12 +562,15 @@ def main() -> None:
     )
 
     history: list[dict[str, Any]] = []
+    step0_sanity: dict[str, float] | None = None
     if val_loader is not None:
         val_m0 = evaluate_dpo(model, val_loader, args.beta, args.nll_weight, args.length_normalize, device)
         print(
             f"[Val step=   0] loss={val_m0['loss']:.4f} dpo={val_m0['dpo_loss']:.4f} sft={val_m0['sft_loss']:.4f} "
             f"acc={val_m0['reward_acc']*100:5.1f}% margin={val_m0['reward_margin']:+.3f} "
-            f"(r+={val_m0['chosen_reward']:+.3f} r-={val_m0['rejected_reward']:+.3f})",
+            f"mpt={val_m0['margin_per_token']:+.5f} "
+            f"(r+={val_m0['chosen_reward']:+.3f} r-={val_m0['rejected_reward']:+.3f}) | "
+            f"mean|pi_ch-ref_ch|={val_m0['abs_pi_ref_ch']:.6f} mean|pi_rj-ref_rj|={val_m0['abs_pi_ref_rj']:.6f}",
             flush=True,
         )
         history.append({"epoch": 0, "step": 0, **{f"val_{k}": v for k, v in val_m0.items()}})
@@ -583,6 +603,19 @@ def main() -> None:
 
             is_boundary = (step_idx % args.grad_accum == 0) or (step_idx == len(train_loader))
             if is_boundary:
+                if opt_step == 0:
+                    ch_drift = acc_metrics.get("abs_pi_ref_ch", 0.0) / max(1, micro_count)
+                    rj_drift = acc_metrics.get("abs_pi_ref_rj", 0.0) / max(1, micro_count)
+                    step0_sanity = {
+                        "mean_abs_pi_ch_minus_ref_ch": ch_drift,
+                        "mean_abs_pi_rj_minus_ref_rj": rj_drift,
+                    }
+                    warn = "  <-- WARNING: expected ~0!" if max(ch_drift, rj_drift) > 1e-2 else " (OK)"
+                    print(
+                        f"[Sanity step=0] mean|pi_ch - ref_ch|={ch_drift:.6f} | "
+                        f"mean|pi_rj - ref_rj|={rj_drift:.6f}{warn}",
+                        flush=True,
+                    )
                 grad_norm = float(torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0))
                 optimizer.step()
                 scheduler.step()
@@ -600,6 +633,7 @@ def main() -> None:
                         f"[Step {opt_step:>4}/{total_opt_steps}] {_bar(opt_step, total_opt_steps)} {pct:5.1f}% | Ep {epoch}/{args.epochs} | "
                         f"loss={avg['loss']:.4f} dpo={avg['dpo_loss']:.4f} sft={avg['sft_loss']:.4f} | "
                         f"acc={avg['reward_acc']*100:5.1f}% margin={avg['reward_margin']:+.3f} "
+                        f"mpt={avg['margin_per_token']:+.5f} "
                         f"(r+={avg['chosen_reward']:+.3f} r-={avg['rejected_reward']:+.3f}) | "
                         f"gn={grad_norm:.2f} lr={cur_lr:.2e} | "
                         f"{sec_per_step:.1f}s/st elapsed={_fmt_dur(elapsed)} eta={_fmt_dur(eta)}{_vram_str(device)}",
@@ -615,6 +649,7 @@ def main() -> None:
                     print(
                         f"[Val step={opt_step:>4}] loss={val_m['loss']:.4f} dpo={val_m['dpo_loss']:.4f} sft={val_m['sft_loss']:.4f} "
                         f"acc={val_m['reward_acc']*100:5.1f}% margin={val_m['reward_margin']:+.3f} "
+                        f"mpt={val_m['margin_per_token']:+.5f} "
                         f"(r+={val_m['chosen_reward']:+.3f} r-={val_m['rejected_reward']:+.3f}) | {time.time() - t_val:.1f}s",
                         flush=True,
                     )
@@ -630,6 +665,7 @@ def main() -> None:
             print(
                 f"[Val epoch={epoch:>3}] loss={val_m['loss']:.4f} dpo={val_m['dpo_loss']:.4f} sft={val_m['sft_loss']:.4f} "
                 f"acc={val_m['reward_acc']*100:5.1f}% margin={val_m['reward_margin']:+.3f} "
+                f"mpt={val_m['margin_per_token']:+.5f} "
                 f"(r+={val_m['chosen_reward']:+.3f} r-={val_m['rejected_reward']:+.3f}) | {time.time() - t_val:.1f}s",
                 flush=True,
             )
@@ -651,6 +687,10 @@ def main() -> None:
                     "beta": args.beta,
                     "nll_weight": args.nll_weight,
                     "length_normalize": args.length_normalize,
+                    "avg_chosen_tokens": avg_ch_tokens,
+                    "avg_rejected_tokens": avg_rj_tokens,
+                    "avg_target_tokens": 0.5 * (avg_ch_tokens + avg_rj_tokens),
+                    "step0_sanity": step0_sanity,
                     "train_pairs": len(train_ds),
                     "val_pairs": len(val_ds) if val_ds else 0,
                     "opt_steps": opt_step,

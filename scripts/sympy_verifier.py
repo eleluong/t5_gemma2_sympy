@@ -330,6 +330,32 @@ def check_verify_solution_uses_sympy(code: str) -> tuple[bool, str]:
     if any(var_assign_counts[v] == 1 for v in hardcoded_step_vars):
         return False, "hardcoded_step_flag"
 
+    # Reject trivial `sp.Eq(var, <literal>)` hardcoding (e.g. `eq = sp.Eq(v, 20); sp.solve(eq, v)`)
+    # when ALL Eq(...) calls in the script are bare-symbol-equals-literal and no other
+    # algebraic SymPy ops (diff, integrate, Matrix, etc.) are present.
+    _TRIVIAL_EQ_ALLOWED_OPS = {"Symbol", "symbols", "Eq", "solve", "solveset", "Rational", "Integer", "Float", "S"}
+    eq_calls: list[ast.Call] = []
+    other_sympy_ops: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if fname == "Eq" and len(node.args) == 2:
+                eq_calls.append(node)
+            elif fname in _SYMPY_VERIFY_ATTRS and fname not in _TRIVIAL_EQ_ALLOWED_OPS:
+                other_sympy_ops.add(fname)
+
+    if eq_calls and not other_sympy_ops:
+        def _is_trivial_eq(call: ast.Call) -> bool:
+            a, b = call.args[0], call.args[1]
+            return (
+                (isinstance(a, ast.Name) and _expr_is_pure_literal_or_const_compare(b))
+                or (isinstance(b, ast.Name) and _expr_is_pure_literal_or_const_compare(a))
+            )
+
+        if all(_is_trivial_eq(c) for c in eq_calls):
+            return False, "trivial_eq_hardcode"
+
     for node in ast.walk(tree):
         # 1) Tautological comparison: `x == x`, `x != x`, or `x == y` where x and y share identical RHS AST
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
@@ -443,6 +469,137 @@ def check_verify_solution_uses_sympy(code: str) -> tuple[bool, str]:
     if not result_depends_on_sympy:
         return False, "result_independent_of_sympy"
     return True, "ok"
+
+
+def _generate_counterfactual_mutations(code: str, max_mutations: int = 3) -> list[str]:
+    """Generate behavioral counterfactual mutations of a boolean SymPy script.
+
+    1) First tries perturbing numeric constants in problem setup / expressions
+       (skipping `== 0` / `!= 0` thresholds, exponents, subscripts, and `diff` orders).
+       A genuine verifier depends on the problem numbers and flips `True -> False`;
+       a tautology like `f - expand(f) == 0` or `jx*jy - jy*jx == 0` stays `True`.
+    2) If no mutable numeric constants exist (e.g. pure symbolic trig identity),
+       falls back to perturbing an explicit `rhs` / `claimed*` assignment by `+ 997`.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+
+    # Collect AST node ids to skip (compare-to-zero, exponents, subscripts, diff/range args)
+    skip_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            for op, comp in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.Eq, ast.NotEq)) and isinstance(comp, ast.Constant) and comp.value == 0:
+                    skip_ids.add(id(comp))
+            if isinstance(node.left, ast.Constant) and node.left.value == 0:
+                skip_ids.add(id(node.left))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            skip_ids.add(id(node.right))
+        elif isinstance(node, ast.Subscript):
+            for sub in ast.walk(node.slice):
+                skip_ids.add(id(sub))
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if fname in {"range", "diff", "Derivative", "series", "Rational"}:
+                # Skip derivative order / range bounds / Rational denominator
+                for arg in node.args[1:]:
+                    for sub in ast.walk(arg):
+                        skip_ids.add(id(sub))
+
+    # Locate mutable numeric constants (non-bool int/float)
+    target_const_indices: list[int] = []
+    all_consts: list[ast.Constant] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+        ):
+            idx = len(all_consts)
+            all_consts.append(node)
+            if id(node) not in skip_ids:
+                target_const_indices.append(idx)
+
+    mutated_codes: list[str] = []
+    if target_const_indices:
+        # Spread mutations across up to `max_mutations` distinct constants (prefer later ones first,
+        # which are closer to claimed values / problem parameters)
+        chosen_idxs = list(reversed(target_const_indices))[:max_mutations]
+        for target_idx in chosen_idxs:
+            t_copy = ast.parse(code)
+            cur = 0
+            for node in ast.walk(t_copy):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, (int, float))
+                    and not isinstance(node.value, bool)
+                ):
+                    if cur == target_idx:
+                        node.value = node.value + 997
+                        break
+                    cur += 1
+            try:
+                mutated_codes.append(ast.unparse(t_copy))
+            except Exception:  # noqa: BLE001
+                continue
+        return mutated_codes
+
+    # Fallback for purely symbolic identities with no numeric constants: perturb `rhs` / `claimed*`
+    _CLAIM_VAR_RE = re.compile(r"^(rhs|claimed.*|claim.*|student.*|proposed.*)$", re.IGNORECASE)
+    for stmt_idx, stmt in enumerate(tree.body):
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and _CLAIM_VAR_RE.match(stmt.targets[0].id)
+        ):
+            t_copy = ast.parse(code)
+            orig_val = t_copy.body[stmt_idx].value  # type: ignore[attr-defined]
+            t_copy.body[stmt_idx].value = ast.BinOp(  # type: ignore[attr-defined]
+                left=orig_val, op=ast.Add(), right=ast.Constant(value=997)
+            )
+            try:
+                mutated_codes.append(ast.unparse(t_copy))
+            except Exception:  # noqa: BLE001
+                continue
+            if len(mutated_codes) >= max_mutations:
+                break
+    return mutated_codes
+
+
+def check_boolean_counterfactual_sensitivity(
+    code: str,
+    timeout_s: float = 2.0,
+    max_mutations: int = 3,
+) -> tuple[bool, str]:
+    """Behavioral anti-tautology test for boolean SymPy scripts returning `True`.
+
+    Perturbs problem constants (or `rhs`/`claimed*`) and re-executes in the sandbox.
+    If at least one perturbation flips `result` away from `True` (or raises), the script
+    genuinely depends on the problem statement; if ALL perturbations still return `True`,
+    it is flagged as `counterfactual_invariant` (a tautology).
+    """
+    mutations = _generate_counterfactual_mutations(code, max_mutations=max_mutations)
+    if not mutations:
+        return True, "no_mutable_targets"
+
+    pool = _get_pool()
+    any_executed = False
+    for m_code in mutations:
+        payload = pool.run(m_code, "True", "bool_eq", timeout_s)
+        if not payload.get("exec_ok"):
+            # Perturbation broke a domain/assumption -> depends on input
+            return True, "flipped_or_errored"
+        any_executed = True
+        if not payload.get("match"):
+            # Result flipped away from True!
+            return True, "flipped"
+    if any_executed:
+        return False, "counterfactual_invariant"
+    return True, "no_exec"
 
 
 def _strip_symbol_assumptions(val: Any, sp: Any) -> Any:
@@ -1245,6 +1402,7 @@ def verify_sympy_code(
     eval_mode: str = "expr_eq",
     timeout_s: float = 3.0,
     require_sympy_verify: bool = False,
+    check_counterfactual: bool = False,
     forbid_caret: bool = True,
     forbid_float_div: bool = False,
 ) -> dict[str, Any]:
@@ -1306,6 +1464,20 @@ def verify_sympy_code(
         result["error"] = f"bare_float_division ({result['error']})"
         result["verdict"] = "DEFINITE_FAIL"
         result["verdict_reason"] = "bare_float_division"
+    elif (
+        check_counterfactual
+        and eval_mode == "bool_eq"
+        and result["verdict"] == "PASS"
+        and result.get("result_repr") == "True"
+    ):
+        cf_ok, cf_msg = check_boolean_counterfactual_sensitivity(cleaned, timeout_s=min(timeout_s, 2.0))
+        result["counterfactual_ok"] = cf_ok
+        if not cf_ok:
+            result["verify_anti_shortcut_ok"] = False
+            result["match"] = False
+            result["error"] = cf_msg
+            result["verdict"] = "DEFINITE_FAIL"
+            result["verdict_reason"] = f"anti_shortcut:{cf_msg}"
     return result
 
 

@@ -48,16 +48,17 @@ MECHANICAL_TASKS = {
     "sympy_word_problem",
 }
 
-# Heavily upweight failed/weak tasks for Phase-2 DPO; downweight saturated sympy_solve
+# Benchmark_v3-aligned mechanical task weights (avoid starving solve/latex_to_sympy
+# or overweighting word_problem/verify_step)
 DEFAULT_TRAIN_TASK_WEIGHTS = {
-    "sympy_word_problem": 2.8,
-    "sympy_verify_step": 2.8,
-    "sympy_prove_identity": 2.2,
-    "sympy_fix": 2.0,
-    "sympy_translate": 1.8,
+    "sympy_solve": 1.5,
     "sympy_verify_solution": 1.5,
-    "sympy_latex_to_sympy": 1.2,
-    "sympy_solve": 0.3,
+    "sympy_word_problem": 1.2,
+    "sympy_translate": 1.2,
+    "sympy_latex_to_sympy": 1.3,
+    "sympy_prove_identity": 1.2,
+    "sympy_fix": 1.3,
+    "sympy_verify_step": 0.9,
 }
 
 COMPLEXITY_WEIGHTS = {
@@ -74,6 +75,8 @@ def _eval_mode_and_req(row: dict[str, Any]) -> tuple[str, bool]:
         return (row.get("eval_mode") or "bool_eq"), True
     if t == "sympy_verify_step":
         return "exact", True
+    if t == "sympy_word_problem":
+        return row.get("eval_mode", "expr_eq"), True
     return row.get("eval_mode", "expr_eq"), False
 
 
@@ -86,6 +89,7 @@ def _verify_gold_row(row: dict[str, Any], timeout_s: float) -> bool:
         eval_mode=eval_mode,
         timeout_s=timeout_s,
         require_sympy_verify=req_sp,
+        check_counterfactual=(eval_mode == "bool_eq"),
         forbid_caret=True,
     )
     if res["verdict"] != "PASS":
@@ -188,6 +192,7 @@ def generate_fresh_programmatic(
             seen_d.add(dh)
             seen_p.add(ph)
             row["seed_source"] = "fresh_programmatic"
+            row["seed_tier"] = "programmatic_oracle"
             accepted.append(row)
 
     return accepted, rejected
@@ -399,7 +404,7 @@ def main() -> None:
     parser.add_argument("--llm-concurrency", type=int, default=12)
     parser.add_argument("--llm-model", type=str, default=None, help="Optional LLM model override (else .env BASE_MODEL)")
     parser.add_argument("--llm-tasks", nargs="*", default=None, help="Optional subset of mechanical tasks for LLM generation")
-    parser.add_argument("--llm-word-ratio", type=float, default=0.40, help="Fraction of fresh LLM prompts dedicated to unseen sympy_word_problem")
+    parser.add_argument("--llm-word-ratio", type=float, default=0.15, help="Fraction of fresh LLM prompts dedicated to unseen sympy_word_problem")
     parser.add_argument("--fresh-programmatic", type=int, default=1000, help="Count of fresh unseen programmatic prompts")
     parser.add_argument("--from-train-count", type=int, default=1000, help="Count of hard/diverse prompts sampled from train_v3")
     parser.add_argument("--train-file", type=Path, default=Path("data/train_v4_sympy.jsonl"))
@@ -418,6 +423,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=202601)
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--no-verify", action="store_true", help="Skip SymPy verification of gold targets (not recommended)")
+    parser.add_argument(
+        "--dual-verify-llm",
+        action="store_true",
+        help="Run Stage-1 independent blind-solver + well-posedness dual-verification on non-programmatic seeds",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -490,6 +500,38 @@ def main() -> None:
             row["prompt_style"] = p_style
     random.Random(args.seed).shuffle(combined)
 
+    stage1_audit: dict[str, Any] | None = None
+    if args.dual_verify_llm and combined:
+        import asyncio
+        from judge_dpo_candidates import verify_seeds_blind_async
+
+        cache_p = args.out.with_name(args.out.stem + "_stage1_judge_cache.jsonl")
+        admitted, rejected_seeds, stage1_audit = asyncio.run(
+            verify_seeds_blind_async(
+                combined,
+                model_override=args.llm_model,
+                concurrency=args.llm_concurrency,
+                timeout_s=args.timeout,
+                cache_path=cache_p,
+            )
+        )
+        rej_path = args.out.with_name(args.out.stem + "_stage1_rejected.jsonl")
+        rej_path.parent.mkdir(parents=True, exist_ok=True)
+        with rej_path.open("w", encoding="utf-8") as rfh:
+            for r in rejected_seeds:
+                rfh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(
+            f"[Stage-1 Dual-Verify] Admitted {len(admitted)}/{len(combined)} "
+            f"({stage1_audit['admit_rate_pct']}%) | rejected={len(rejected_seeds)} -> {rej_path}"
+        )
+        combined = admitted
+    else:
+        for row in combined:
+            row.setdefault(
+                "seed_tier",
+                "programmatic_oracle" if row.get("seed_source") == "fresh_programmatic" else "unverified_llm",
+            )
+
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8") as fh:
         for row in combined:
@@ -507,10 +549,12 @@ def main() -> None:
         "from_train_hard": len(train_rows),
         "train_skipped": train_skip,
         "by_source": dict(Counter(r["seed_source"] for r in combined)),
+        "by_seed_tier": dict(Counter(r.get("seed_tier", "unknown") for r in combined)),
         "by_task_type": dict(Counter(r["task_type"] for r in combined)),
         "by_lang": dict(Counter(r.get("lang", "en") for r in combined)),
         "by_level": dict(Counter(r.get("level", "unknown") for r in combined)),
         "by_complexity": dict(Counter(r.get("complexity", "unknown") for r in combined)),
+        "stage1_dual_verify": stage1_audit,
         "elapsed_s": round(time.time() - t0, 2),
     }
     summary_path = args.out.with_name(args.out.stem + "_summary.json")
