@@ -49,6 +49,7 @@ checkpoints/
 # Experiment tracking & logs
 wandb/
 runs/
+results/
 *.log
 
 # OS & Editors
