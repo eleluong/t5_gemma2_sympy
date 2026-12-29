@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stage-1 Blind-Solver Seed Dual-Verifier & Layer-3B Semantic Fidelity Judge for Data v5.
 
-Provides two verifiable-by-construction LLM+SymPy gates using the repo's `.env`
-OpenAI-compatible client (`BASE_URL`, `API_KEY`, `BASE_MODEL`):
+Provides two verifiable-by-construction LLM+SymPy gates using an OpenAI-compatible
+client (credentials prompted via `getpass`, never read from environment variables):
 
 1. `verify-seeds` (Stage 1 — Tier-B LLM Seed Dual-Verification):
    - Sends ONLY `prompt` (never `gold_target` or `expected_repr`) to an independent
@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from getpass import getpass
 import hashlib
 import json
-import os
 import re
 import sys
 import time
@@ -33,7 +33,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,14 +61,17 @@ def _extract_json(text: str) -> dict[str, Any]:
         return json.loads(repaired)
 
 
-def _make_client(model_override: str | None = None) -> tuple[AsyncOpenAI, str]:
-    load_dotenv()
-    base_url = os.environ.get("BASE_URL") or os.environ.get("OPENAI_BASE_URL")
-    api_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
-    model = model_override or os.environ.get("JUDGE_MODEL") or os.environ.get("BASE_MODEL") or "qwen3.8-flash"
-    if not api_key:
-        raise RuntimeError("Missing API_KEY (or OPENAI_API_KEY / DEEPSEEK_API_KEY) in environment or .env")
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url) if base_url else AsyncOpenAI(api_key=api_key)
+def _make_client(
+    model_override: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> tuple[AsyncOpenAI, str]:
+    key = (api_key or "").strip() or getpass("Enter LLM API key: ").strip()
+    if not key:
+        raise RuntimeError("API key is required (entered via getpass).")
+    url = base_url.strip() if base_url is not None else getpass("Enter LLM Base URL (leave blank for default OpenAI): ").strip()
+    model = (model_override or "").strip() or "qwen3.8-flash"
+    client = AsyncOpenAI(api_key=key, base_url=url) if url else AsyncOpenAI(api_key=key)
     return client, model
 
 
@@ -147,6 +149,8 @@ async def verify_seeds_blind_async(
     rows: list[dict[str, Any]],
     *,
     model_override: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
     concurrency: int = 12,
     timeout_s: float = 4.0,
     cache_path: Path | None = None,
@@ -163,7 +167,7 @@ async def verify_seeds_blind_async(
                 cache[c_row["cache_key"]] = c_row
 
     programmatic_sources = {"fresh_programmatic", "unseen_hard_prog", "unseen_multiclaim"}
-    client, model = _make_client(model_override)
+    client, model = _make_client(model_override=model_override, api_key=api_key, base_url=base_url)
     sem = asyncio.Semaphore(max(1, concurrency))
     cache_lock = asyncio.Lock()
 
@@ -262,6 +266,8 @@ async def judge_candidates_batch_async(
     items: list[dict[str, Any]],
     *,
     model_override: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
     concurrency: int = 16,
     cache_path: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -277,7 +283,7 @@ async def judge_candidates_batch_async(
             if c_row.get("cache_key"):
                 cache[c_row["cache_key"]] = c_row
 
-    client, model = _make_client(model_override)
+    client, model = _make_client(model_override=model_override, api_key=api_key, base_url=base_url)
     sem = asyncio.Semaphore(max(1, concurrency))
     cache_lock = asyncio.Lock()
 
@@ -345,6 +351,8 @@ def judge_candidates_batch(
     items: list[dict[str, Any]],
     *,
     model_override: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
     concurrency: int = 16,
     cache_path: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -353,6 +361,8 @@ def judge_candidates_batch(
         judge_candidates_batch_async(
             items,
             model_override=model_override,
+            api_key=api_key,
+            base_url=base_url,
             concurrency=concurrency,
             cache_path=cache_path,
         )
