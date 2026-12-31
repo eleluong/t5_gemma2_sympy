@@ -568,11 +568,23 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     0.0
                 };
+                let pct_done = 100.0 * (done_jobs as f64) / (total_jobs.max(1) as f64);
+                let elapsed_s = t_wall_all.elapsed().as_secs_f64();
+                let eta_s = if done_jobs > 0 && done_jobs < total_jobs {
+                    elapsed_s * ((total_jobs - done_jobs) as f64) / (done_jobs as f64)
+                } else {
+                    0.0
+                };
+                let eta_m = (eta_s as u64) / 60;
+                let eta_rem = (eta_s as u64) % 60;
                 println!(
-                    "[{:04}-{:04}/{:04}] ({:<6}) batch={:2} max_in={:3} out={:4} enc={:6.1}ms dec={:7.1}ms ({:6.1} agg tok/s)",
+                    "[{:04}-{:04}/{:04} | {:5.1}% | eta {:02}m{:02}s] ({:<6}) batch={:3} max_in={:3} out={:5} enc={:6.1}ms dec={:7.1}ms ({:6.1} agg tok/s)",
                     start_idx,
                     done_jobs,
                     total_jobs,
+                    pct_done,
+                    eta_m,
+                    eta_rem,
                     strategy_name,
                     chunk.len(),
                     max_in,
@@ -581,6 +593,7 @@ fn main() -> anyhow::Result<()> {
                     chunk_dec_ms,
                     batch_tok_s,
                 );
+                let _ = std::io::stdout().flush();
             }
         }
     } else if batch_size == 1 {

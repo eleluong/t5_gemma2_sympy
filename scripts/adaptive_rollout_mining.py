@@ -87,8 +87,19 @@ def filter_round2_seeds(
             jobs.append((rid, (p, exp, em, req, timeout_s)))
 
     if workers > 1 and len(jobs) > 16:
+        t_filt = time.time()
+        oks: list[bool] = []
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            oks = list(ex.map(_verify_worker, [j[1] for j in jobs], chunksize=16))
+            for done_i, ok in enumerate(ex.map(_verify_worker, [j[1] for j in jobs], chunksize=16), start=1):
+                oks.append(ok)
+                if done_i % 500 == 0 or done_i == len(jobs):
+                    el = time.time() - t_filt
+                    eta = el * (len(jobs) - done_i) / max(1, done_i)
+                    print(
+                        f"  [CPU filter] {done_i}/{len(jobs)} ({100.0 * done_i / len(jobs):5.1f}%) "
+                        f"elapsed={el:.1f}s eta={eta:.1f}s",
+                        flush=True,
+                    )
     else:
         oks = [_verify_worker(j[1]) for j in jobs]
 
