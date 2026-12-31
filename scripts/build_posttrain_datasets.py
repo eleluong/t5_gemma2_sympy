@@ -315,6 +315,8 @@ def build_arm_b_rft_dataset(
     scored: dict[str, list[dict[str, Any]]],
     replay_pool: list[dict[str, Any]],
     *,
+    prose_replay_pool: list[dict[str, Any]] | None = None,
+    prose_replay_share: float = 0.12,
     weak_task_gold_cap: float = 0.45,
     other_task_gold_cap: float = 0.20,
     replay_share: float = 0.18,
@@ -420,6 +422,28 @@ def build_arm_b_rft_dataset(
     rng.shuffle(strong_replay)
     n_replay = int((replay_share / max(1e-6, 1.0 - replay_share)) * len(core_rows))
     final_rows = core_rows + strong_replay[:n_replay]
+
+    # Optional grounded prose replay so RFT on multi-task SFT v5 preserves prose tasks
+    if prose_replay_pool and prose_replay_share > 0:
+        prose_items = [
+            {
+                "id": f"rft_v6_prose_{r.get('id', i)}",
+                "lang": r.get("lang", "en"),
+                "task_type": r.get("task_type", "sympy_explain"),
+                "prompt": r["prompt"],
+                "sympy_code": r.get("sympy_code", ""),
+                "target": r.get("target", ""),
+                "expected_repr": r.get("expected_repr"),
+                "eval_mode": r.get("eval_mode", "llm_judge"),
+                "rft_source": "replay_grounded_prose",
+            }
+            for i, r in enumerate(prose_replay_pool)
+            if r.get("task_type") in {"sympy_explain", "sympy_to_math_solution"} and r.get("target")
+        ]
+        rng.shuffle(prose_items)
+        n_prose = int((prose_replay_share / max(1e-6, 1.0 - prose_replay_share)) * len(final_rows))
+        final_rows.extend(prose_items[:n_prose])
+
     rng.shuffle(final_rows)
 
     n = max(1, len(final_rows))
@@ -446,6 +470,8 @@ def main() -> None:
     parser.add_argument("--seeds", type=Path, required=True, help="Unseen verified seeds JSONL")
     parser.add_argument("--rollouts", type=Path, required=True, help="K=16 rollouts JSONL from t5gemma2-bench")
     parser.add_argument("--replay-file", type=Path, default=Path("data/train_v4_sympy.jsonl"))
+    parser.add_argument("--prose-replay", type=Path, default=None, help="Optional grounded prose JSONL to preserve prose tasks during RFT")
+    parser.add_argument("--prose-replay-share", type=float, default=0.12)
     parser.add_argument("--out-dpo", type=Path, default=Path("data/posttrain_v6/dpo_v6_train.jsonl"))
     parser.add_argument("--out-rft", type=Path, default=Path("data/posttrain_v6/rft_v6_train.jsonl"))
     parser.add_argument("--audit-out", type=Path, default=Path("data/posttrain_v6/posttrain_build_audit.json"))
@@ -459,6 +485,7 @@ def main() -> None:
     seeds = {r["id"]: r for r in load_jsonl(args.seeds)}
     rollouts = load_jsonl(args.rollouts)
     replay_pool = load_jsonl(args.replay_file) if args.replay_file and args.replay_file.exists() else []
+    prose_pool = load_jsonl(args.prose_replay) if args.prose_replay and args.prose_replay.exists() else None
 
     scored = score_all_rollouts(seeds, rollouts, timeout_s=args.timeout_s, workers=args.workers)
 
@@ -494,7 +521,14 @@ def main() -> None:
             layer3b_stats = {"enabled": True, "judged": len(items_to_judge), "false_passes_demoted": false_passes}
 
     dpo_pairs, dpo_audit = build_arm_a_dpo_pairs(seeds, scored, seed=args.seed)
-    rft_rows, rft_audit = build_arm_b_rft_dataset(seeds, scored, replay_pool, seed=args.seed)
+    rft_rows, rft_audit = build_arm_b_rft_dataset(
+        seeds,
+        scored,
+        replay_pool,
+        prose_replay_pool=prose_pool,
+        prose_replay_share=args.prose_replay_share,
+        seed=args.seed,
+    )
 
     _write_jsonl(args.out_dpo, dpo_pairs)
     _write_jsonl(args.out_rft, rft_rows)
