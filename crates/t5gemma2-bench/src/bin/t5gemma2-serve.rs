@@ -395,6 +395,8 @@ fn main() -> anyhow::Result<()> {
         LoadOptions {
             compute_type,
             load_vision: args.with_vision,
+            lm_head_q8: false,
+            calibration: None,
         },
     )
     .with_context(|| format!("failed to load model from {}", args.model_dir.display()))?;

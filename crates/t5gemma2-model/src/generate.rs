@@ -60,6 +60,26 @@ pub fn generate(
     generate_with_hook_and_stop(model, input_ids, pixel_values, gen_cfg, &mut hook, |_| false)
 }
 
+/// Fast argmax over the last dimension of `[B, 1, V]` logits, returning `Vec<u32>` on CPU.
+/// Uses the fused 2-stage Metal argmax kernel directly on `BF16`/`F16`/`F32` (no `F32` cast).
+fn fast_greedy_argmax(logits: &Tensor) -> Result<Vec<u32>> {
+    let logits_2d = logits.squeeze(1)?;
+    #[cfg(feature = "metal")]
+    if logits_2d.device().is_metal()
+        && crate::metal_fused::metal_fused_enabled()
+        && matches!(logits_2d.dtype(), DType::BF16 | DType::F16 | DType::F32)
+    {
+        return crate::metal_fused::fused_argmax_last_dim(&logits_2d)?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<u32>();
+    }
+    logits_2d
+        .to_dtype(DType::F32)?
+        .argmax(D::Minus1)?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<u32>()
+}
+
 /// Run autoregressive generation with an optional profiling `ModelHook` and a custom
 /// early-stop predicate `should_stop(&generated_tokens)` (e.g. stop-sequence matching).
 pub fn generate_with_hook_and_stop<H, F>(
@@ -121,12 +141,7 @@ where
             hook,
         )?; // [1, 1, vocab]
         let next_tok = if fast_greedy {
-            logits
-                .squeeze(1)?
-                .to_dtype(DType::F32)?
-                .argmax(D::Minus1)?
-                .to_device(&Device::Cpu)?
-                .to_vec1::<u32>()?[0]
+            fast_greedy_argmax(&logits)?[0]
         } else if fast_gpu_sample {
             let logits_2d = logits.squeeze(1)?.to_dtype(DType::F32)?;
             sample_batch_on_device(&logits_2d, gen_cfg)?[0]
@@ -282,12 +297,7 @@ where
         )?; // [cur_b, 1, vocab]
 
         let sampled: Vec<u32> = if fast_greedy {
-            logits
-                .squeeze(1)?
-                .to_dtype(DType::F32)?
-                .argmax(D::Minus1)?
-                .to_device(&Device::Cpu)?
-                .to_vec1::<u32>()?
+            fast_greedy_argmax(&logits)?
         } else if fast_gpu_sample {
             let logits_2d = logits.squeeze(1)?.to_dtype(DType::F32)?;
             sample_batch_on_device(&logits_2d, gen_cfg)?

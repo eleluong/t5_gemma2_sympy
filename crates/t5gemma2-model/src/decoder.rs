@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 
-use candle_core::{Module, Result, Tensor};
+use candle_core::{Device, Module, Result, Tensor};
 use candle_nn::VarBuilder;
 
+use crate::calibrate::{scale_linear_weight_cols, CalibrationScales};
 use crate::config::{LayerType, T5Gemma2TextConfig};
 use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
 use crate::kv_cache::EncoderDecoderCache;
 use crate::layers::{
-    apply_rotary_pos_emb, attention_forward, T5Gemma2Mlp, T5Gemma2RmsNorm,
-    T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
+    attention_forward, can_use_fused_qkv_direct_kv_write, fused_post_rmsnorm_add_pre_rmsnorm,
+    fused_qkv_split_qknorm_rope, fused_qkv_split_qknorm_rope_into_kv, T5Gemma2Mlp,
+    T5Gemma2RmsNorm, T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
 };
 use crate::masks::build_decoder_merged_masks;
 use crate::quant::{LinearLayer, QuantMode};
@@ -22,9 +24,8 @@ use crate::quant::{LinearLayer, QuantMode};
 /// - Self and cross `k, v` are concatenated along dim 2 before a single attention pass.
 #[derive(Debug, Clone)]
 struct T5Gemma2MergedAttention {
-    q_proj: LinearLayer,
-    k_proj: LinearLayer,
-    v_proj: LinearLayer,
+    qkv_proj: LinearLayer,
+    kv_proj: LinearLayer,
     o_proj: LinearLayer,
     q_norm: T5Gemma2RmsNorm,
     k_norm: T5Gemma2RmsNorm,
@@ -37,6 +38,7 @@ struct T5Gemma2MergedAttention {
     scaling: f64,
     softcap: Option<f64>,
     sliding_window: Option<usize>,
+    kv_proj_shared_with_qkv: bool,
 }
 
 impl T5Gemma2MergedAttention {
@@ -44,45 +46,67 @@ impl T5Gemma2MergedAttention {
         config: &T5Gemma2TextConfig,
         layer_idx: usize,
         quant_mode: QuantMode,
+        input_scales: Option<&[f32]>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
         let head_dim = config.head_dim;
         let num_heads = config.num_attention_heads;
         let num_kv_heads = config.num_key_value_heads;
-        let q_proj = LinearLayer::load(
-            config.hidden_size,
-            num_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("q_proj"),
-        )?;
-        let k_proj = LinearLayer::load(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("k_proj"),
-        )?;
-        let v_proj = LinearLayer::load(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("v_proj"),
-        )?;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let q_w = vb.pp("q_proj").get((q_dim, config.hidden_size), "weight")?;
+        let k_w = vb.pp("k_proj").get((kv_dim, config.hidden_size), "weight")?;
+        let v_w = vb.pp("v_proj").get((kv_dim, config.hidden_size), "weight")?;
+        let mut qkv_w = Tensor::cat(&[&q_w, &k_w, &v_w], 0)?;
+        let kv_w_cpu = if quant_mode.is_quantized() || input_scales.is_some() {
+            // Cross-attention `kv_proj` reads unscaled `encoder_hidden_states`, so keep it unscaled.
+            Some(Tensor::cat(&[&k_w, &v_w], 0)?)
+        } else {
+            None
+        };
+        if let Some(s) = input_scales {
+            qkv_w = scale_linear_weight_cols(&qkv_w, s)?;
+        }
+        let (qkv_b, kv_b) = if config.attention_bias {
+            let q_b = vb.pp("q_proj").get(q_dim, "bias")?;
+            let k_b = vb.pp("k_proj").get(kv_dim, "bias")?;
+            let v_b = vb.pp("v_proj").get(kv_dim, "bias")?;
+            let qkv_b = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
+            let kv_b = qkv_b.narrow(0, q_dim, 2 * kv_dim)?;
+            (Some(qkv_b), Some(kv_b))
+        } else {
+            (None, None)
+        };
+        let qkv_proj = LinearLayer::from_dense_weight(qkv_w, qkv_b, quant_mode, target_device)?;
+        let kv_proj = if let Some(kv_w) = kv_w_cpu {
+            LinearLayer::from_dense_weight(kv_w, kv_b, quant_mode, target_device)?
+        } else if let LinearLayer::Dense(ref l) = qkv_proj {
+            // Zero-copy GPU view into the tail of `qkv_proj`'s dense weight.
+            let kv_w = l.weight().narrow(0, q_dim, 2 * kv_dim)?;
+            let kv_b_dev = match kv_b {
+                Some(b) => Some(b.to_device(target_device)?),
+                None => None,
+            };
+            LinearLayer::Dense(candle_nn::Linear::new(kv_w, kv_b_dev))
+        } else {
+            unreachable!()
+        };
         let o_proj = LinearLayer::load(
-            num_heads * head_dim,
+            q_dim,
             config.hidden_size,
             config.attention_bias,
             quant_mode,
+            target_device,
             vb.pp("o_proj"),
         )?;
-        let q_norm = T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("q_norm"))?;
-        let k_norm = T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("k_norm"))?;
+        let q_norm =
+            T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, target_device, vb.pp("q_norm"))?;
+        let k_norm =
+            T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, target_device, vb.pp("k_norm"))?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
+            kv_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -95,7 +119,38 @@ impl T5Gemma2MergedAttention {
             scaling: config.attn_scaling(),
             softcap: config.attn_logit_softcapping,
             sliding_window: config.sliding_window,
+            kv_proj_shared_with_qkv: !quant_mode.is_quantized() && input_scales.is_none(),
         })
+    }
+
+    fn compute_cross_kv<H: ModelHook>(
+        &self,
+        encoder_hidden_states: &Tensor,
+        is_sliding: Option<bool>,
+        hook: &mut H,
+    ) -> Result<(Tensor, Tensor)> {
+        let (cb, cl, _) = encoder_hidden_states.dims3()?;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        trace_tensor_op(
+            hook,
+            "decoder",
+            Some(self.layer_idx),
+            is_sliding,
+            OpKind::CrossKvProj,
+            || {
+                let kv = self.kv_proj.forward(encoder_hidden_states)?;
+                let raw_k = kv
+                    .narrow(2, 0, kv_dim)?
+                    .reshape((cb, cl, self.num_kv_heads, self.head_dim))?
+                    .transpose(1, 2)?;
+                let ck = self.k_norm.forward(&raw_k)?;
+                let cv = kv
+                    .narrow(2, kv_dim, kv_dim)?
+                    .reshape((cb, cl, self.num_kv_heads, self.head_dim))?
+                    .transpose(1, 2)?;
+                Ok((ck, cv))
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -112,88 +167,121 @@ impl T5Gemma2MergedAttention {
         let (b, l, _) = xs.dims3()?;
         let is_sliding = Some(self.layer_type.is_sliding());
 
-        let q = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::QkvProj, || {
-            self.q_proj
-                .forward(xs)?
-                .reshape((b, l, self.num_heads, self.head_dim))?
-                .transpose(1, 2)
+        let qkv = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::QkvProj, || {
+            self.qkv_proj.forward(xs)
         })?;
-        let k_self = self
-            .k_proj
-            .forward(xs)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v_self = self
-            .v_proj
-            .forward(xs)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let q = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::QkNorm, || {
-            self.q_norm.forward(&q)
-        })?;
-        let k_self = self.k_norm.forward(&k_self)?;
-        let (q, k_self) = apply_rotary_pos_emb(&q, &k_self, cos, sin)?;
-
-        let (k_self, v_self) = match cache.as_deref_mut() {
-            Some(c) => c.update_self(self.layer_idx, k_self, v_self)?,
-            None => (k_self, v_self),
+        let sliding_w = if self.layer_type.is_sliding() {
+            self.sliding_window
+        } else {
+            None
         };
 
-        let (k_cross, v_cross) = if let Some(cached) = cache
-            .as_deref()
-            .and_then(|c| c.get_cross(self.layer_idx))
-        {
-            (cached.0.clone(), cached.1.clone())
+        // Direct-KV-write fused path: writes K/V straight into pre-allocated cache buffers
+        // with zero temporary K/V allocations and zero `slice_set` kernels.
+        let (q, k_merged, v_merged) = if let Some(c) = cache.as_deref_mut() {
+            if !c.has_cross(self.layer_idx) {
+                let (ck, cv) = self.compute_cross_kv(encoder_hidden_states, is_sliding, hook)?;
+                c.set_cross(self.layer_idx, &ck, &cv)?;
+            }
+            if can_use_fused_qkv_direct_kv_write(&qkv, &self.q_norm, &self.k_norm) {
+                let q = trace_tensor_op(
+                    hook,
+                    "decoder",
+                    Some(self.layer_idx),
+                    is_sliding,
+                    OpKind::QkNorm,
+                    || {
+                        let (k_buf, v_buf, write_off) = c.prepare_direct_write(self.layer_idx, l)?;
+                        fused_qkv_split_qknorm_rope_into_kv(
+                            &qkv,
+                            &self.q_norm,
+                            &self.k_norm,
+                            cos,
+                            sin,
+                            k_buf,
+                            v_buf,
+                            write_off,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                        )
+                    },
+                )?;
+                let (km, vm) =
+                    c.finish_direct_write(self.layer_idx, l, merged_mask.is_none(), sliding_w)?;
+                (q, km, vm)
+            } else {
+                let (q, k_self, v_self) = trace_tensor_op(
+                    hook,
+                    "decoder",
+                    Some(self.layer_idx),
+                    is_sliding,
+                    OpKind::QkNorm,
+                    || {
+                        fused_qkv_split_qknorm_rope(
+                            &qkv,
+                            &self.q_norm,
+                            &self.k_norm,
+                            cos,
+                            sin,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                        )
+                    },
+                )?;
+                let (km, vm) = c.update_self_and_get_merged(
+                    self.layer_idx,
+                    &k_self,
+                    &v_self,
+                    merged_mask.is_none(),
+                    sliding_w,
+                )?;
+                (q, km, vm)
+            }
         } else {
-            let (cb, cl, _) = encoder_hidden_states.dims3()?;
-            let ck = trace_tensor_op(
+            let (q, k_self, v_self) = trace_tensor_op(
                 hook,
                 "decoder",
                 Some(self.layer_idx),
                 is_sliding,
-                OpKind::CrossKvProj,
+                OpKind::QkNorm,
                 || {
-                    let raw = self
-                        .k_proj
-                        .forward(encoder_hidden_states)?
-                        .reshape((cb, cl, self.num_kv_heads, self.head_dim))?
-                        .transpose(1, 2)?;
-                    self.k_norm.forward(&raw)
+                    fused_qkv_split_qknorm_rope(
+                        &qkv,
+                        &self.q_norm,
+                        &self.k_norm,
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                    )
                 },
             )?;
-            let cv = self
-                .v_proj
-                .forward(encoder_hidden_states)?
-                .reshape((cb, cl, self.num_kv_heads, self.head_dim))?
-                .transpose(1, 2)?;
-            if let Some(c) = cache.as_deref_mut() {
-                c.set_cross(self.layer_idx, ck.clone(), cv.clone());
-            }
-            (ck, cv)
-        };
-
-        // For unmasked single-token decode on sliding-window layers, slice self-KV to the
-        // active window `[len - W .. len)` so every merged KV entry is valid (mask = None),
-        // enabling FlashAttention (CUDA) and FlashDecoding `sdpa_vector` (Metal).
-        let (k_self_eff, v_self_eff) = if merged_mask.is_none() && self.layer_type.is_sliding() {
-            if let Some(w) = self.sliding_window {
-                let self_len = k_self.dim(2)?;
-                if self_len > w {
-                    let start = self_len - w;
-                    (k_self.narrow(2, start, w)?, v_self.narrow(2, start, w)?)
+            let (k_cross, v_cross) =
+                self.compute_cross_kv(encoder_hidden_states, is_sliding, hook)?;
+            let (k_self_eff, v_self_eff) = if merged_mask.is_none() {
+                if let Some(w) = sliding_w {
+                    let self_len = k_self.dim(2)?;
+                    if self_len > w {
+                        let start = self_len - w;
+                        (k_self.narrow(2, start, w)?, v_self.narrow(2, start, w)?)
+                    } else {
+                        (k_self, v_self)
+                    }
                 } else {
                     (k_self, v_self)
                 }
             } else {
                 (k_self, v_self)
-            }
-        } else {
-            (k_self, v_self)
+            };
+            (
+                q,
+                Tensor::cat(&[&k_self_eff, &k_cross], 2)?,
+                Tensor::cat(&[&v_self_eff, &v_cross], 2)?,
+            )
         };
-
-        let k_merged = Tensor::cat(&[&k_self_eff, &k_cross], 2)?;
-        let v_merged = Tensor::cat(&[&v_self_eff, &v_cross], 2)?;
 
         let attn = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::AttnCore, || {
             attention_forward(
@@ -214,6 +302,15 @@ impl T5Gemma2MergedAttention {
             self.o_proj.forward(&out)
         })
     }
+
+    fn weight_bytes(&self) -> usize {
+        let kv_extra = if self.kv_proj_shared_with_qkv {
+            0
+        } else {
+            self.kv_proj.weight_bytes()
+        };
+        self.qkv_proj.weight_bytes() + kv_extra + self.o_proj.weight_bytes()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,29 +330,79 @@ impl T5Gemma2DecoderLayer {
         config: &T5Gemma2TextConfig,
         layer_idx: usize,
         quant_mode: QuantMode,
+        calibration: Option<&CalibrationScales>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let self_attn =
-            T5Gemma2MergedAttention::load(config, layer_idx, quant_mode, vb.pp("self_attn"))?;
-        let pre_self_attn_layernorm = T5Gemma2RmsNorm::load(
+        let attn_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&format!("decoder.layers.{layer_idx}.pre_attn")))
+        } else {
+            None
+        };
+        let mlp_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&format!("decoder.layers.{layer_idx}.pre_mlp")))
+        } else {
+            None
+        };
+        let down_key = format!("decoder.layers.{layer_idx}.mlp_down");
+        let down_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&down_key))
+        } else {
+            None
+        };
+        let layer_type = config.layer_type(layer_idx);
+        let (attn_quant, gate_up_quant, down_quant) = if matches!(quant_mode, QuantMode::Mixed) {
+            let is_sensitive = layer_idx == 0
+                || layer_idx + 1 == config.num_hidden_layers
+                || layer_type == LayerType::FullAttention;
+            let down_promoted = calibration.map(|c| c.is_promoted_to_q8(&down_key)).unwrap_or(false);
+            let gu_q = if is_sensitive { QuantMode::Q8_0 } else { QuantMode::Q4K };
+            let dn_q = if is_sensitive || down_promoted { QuantMode::Q8_0 } else { QuantMode::Q4K };
+            (QuantMode::Q8_0, gu_q, dn_q)
+        } else {
+            (quant_mode, quant_mode, quant_mode)
+        };
+        let self_attn = T5Gemma2MergedAttention::load(
+            config,
+            layer_idx,
+            attn_quant,
+            attn_scales,
+            target_device,
+            vb.pp("self_attn"),
+        )?;
+        let pre_self_attn_layernorm = T5Gemma2RmsNorm::load_scaled(
             config.hidden_size,
             config.rms_norm_eps,
+            attn_scales,
+            target_device,
             vb.pp("pre_self_attn_layernorm"),
         )?;
         let post_self_attn_layernorm = T5Gemma2RmsNorm::load(
             config.hidden_size,
             config.rms_norm_eps,
+            target_device,
             vb.pp("post_self_attn_layernorm"),
         )?;
-        let mlp = T5Gemma2Mlp::load(config, quant_mode, vb.pp("mlp"))?;
-        let pre_feedforward_layernorm = T5Gemma2RmsNorm::load(
+        let mlp = T5Gemma2Mlp::load_scaled(
+            config,
+            gate_up_quant,
+            down_quant,
+            mlp_scales,
+            down_scales,
+            target_device,
+            vb.pp("mlp"),
+        )?;
+        let pre_feedforward_layernorm = T5Gemma2RmsNorm::load_scaled(
             config.hidden_size,
             config.rms_norm_eps,
+            mlp_scales,
+            target_device,
             vb.pp("pre_feedforward_layernorm"),
         )?;
         let post_feedforward_layernorm = T5Gemma2RmsNorm::load(
             config.hidden_size,
             config.rms_norm_eps,
+            target_device,
             vb.pp("post_feedforward_layernorm"),
         )?;
         Ok(Self {
@@ -271,22 +418,21 @@ impl T5Gemma2DecoderLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_hook<H: ModelHook>(
+    fn forward_fused_with_hook<H: ModelHook>(
         &self,
-        xs: &Tensor,
+        res: &Tensor,
+        normed_in: &Tensor,
+        next_norm: &T5Gemma2RmsNorm,
         encoder_hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
         merged_mask: Option<&Tensor>,
         cache: Option<&mut EncoderDecoderCache>,
         hook: &mut H,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor)> {
         let is_sliding = Some(self.layer_type.is_sliding());
-        let h = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::PreAttnNorm, || {
-            self.pre_self_attn_layernorm.forward(xs)
-        })?;
-        let h = self.self_attn.forward_with_hook(
-            &h,
+        let attn_out = self.self_attn.forward_with_hook(
+            normed_in,
             encoder_hidden_states,
             cos,
             sin,
@@ -294,21 +440,48 @@ impl T5Gemma2DecoderLayer {
             cache,
             hook,
         )?;
-        let h = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::PostAttnNorm, || {
-            self.post_self_attn_layernorm.forward(&h)
-        })?;
-        let xs = (xs + h)?;
-
-        let h = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::PreMlpNorm, || {
-            self.pre_feedforward_layernorm.forward(&xs)
-        })?;
-        let h = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::Mlp, || {
-            self.mlp.forward(&h)
-        })?;
-        let h = trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::PostMlpNorm, || {
-            self.post_feedforward_layernorm.forward(&h)
-        })?;
-        xs + h
+        let (res_mid, mlp_in) = trace_tensor_op(
+            hook,
+            "decoder",
+            Some(self.layer_idx),
+            is_sliding,
+            OpKind::PostAttnNorm,
+            || {
+                fused_post_rmsnorm_add_pre_rmsnorm(
+                    res,
+                    &attn_out,
+                    &self.post_self_attn_layernorm,
+                    &self.pre_feedforward_layernorm,
+                )
+            },
+        )?;
+        if hook.wants_tensor_tap("decoder", Some(self.layer_idx), OpKind::PreMlpNorm) {
+            hook.on_tensor_tap("decoder", Some(self.layer_idx), OpKind::PreMlpNorm, &mlp_in);
+        }
+        let mlp_out = if hook.wants_tensor_tap("decoder", Some(self.layer_idx), OpKind::MlpDownInput) {
+            let (out, down_in) = self.mlp.forward_with_down_in(&mlp_in)?;
+            hook.on_tensor_tap("decoder", Some(self.layer_idx), OpKind::MlpDownInput, &down_in);
+            out
+        } else {
+            trace_tensor_op(hook, "decoder", Some(self.layer_idx), is_sliding, OpKind::Mlp, || {
+                self.mlp.forward(&mlp_in)
+            })?
+        };
+        trace_tensor_op(
+            hook,
+            "decoder",
+            Some(self.layer_idx),
+            is_sliding,
+            OpKind::PostMlpNorm,
+            || {
+                fused_post_rmsnorm_add_pre_rmsnorm(
+                    &res_mid,
+                    &mlp_out,
+                    &self.post_feedforward_layernorm,
+                    next_norm,
+                )
+            },
+        )
     }
 }
 
@@ -328,6 +501,10 @@ impl T5Gemma2Decoder {
         eoi_token_index: u32,
         tied_embedding: Option<&T5Gemma2ScaledWordEmbedding>,
         quant_mode: QuantMode,
+        offload_embed_to_cpu: bool,
+        lm_head_quantized: bool,
+        calibration: Option<&CalibrationScales>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
         let embed_scale = (config.hidden_size as f64).sqrt();
@@ -345,7 +522,8 @@ impl T5Gemma2Decoder {
                 config.hidden_size,
                 embed_scale,
                 eoi_token_index,
-                quant_mode,
+                offload_embed_to_cpu,
+                target_device,
                 vb.pp("embed_tokens"),
             )?.0,
         };
@@ -355,11 +533,24 @@ impl T5Gemma2Decoder {
                 config,
                 i,
                 quant_mode,
+                calibration,
+                target_device,
                 vb.pp(format!("layers.{i}")),
             )?);
         }
-        let norm = T5Gemma2RmsNorm::load(config.hidden_size, config.rms_norm_eps, vb.pp("norm"))?;
-        let rotary_emb = T5Gemma2RotaryEmbedding::new(config, vb.device())?;
+        let final_norm_scales = if lm_head_quantized {
+            calibration.and_then(|c| c.get("decoder.final_norm"))
+        } else {
+            None
+        };
+        let norm = T5Gemma2RmsNorm::load_scaled(
+            config.hidden_size,
+            config.rms_norm_eps,
+            final_norm_scales,
+            target_device,
+            vb.pp("norm"),
+        )?;
+        let rotary_emb = T5Gemma2RotaryEmbedding::new(config, target_device)?;
         Ok(Self {
             config: config.clone(),
             embed_tokens,
@@ -380,13 +571,7 @@ impl T5Gemma2Decoder {
     pub fn weight_bytes(&self) -> usize {
         self.layers
             .iter()
-            .map(|l| {
-                l.self_attn.q_proj.weight_bytes()
-                    + l.self_attn.k_proj.weight_bytes()
-                    + l.self_attn.v_proj.weight_bytes()
-                    + l.self_attn.o_proj.weight_bytes()
-                    + l.mlp.weight_bytes()
-            })
+            .map(|l| l.self_attn.weight_bytes() + l.mlp.weight_bytes())
             .sum()
     }
 
@@ -406,7 +591,7 @@ impl T5Gemma2Decoder {
         let past_len = cache.as_deref().map(EncoderDecoderCache::get_seq_length).unwrap_or(0);
 
         let embeds = trace_tensor_op(hook, "decoder", None, None, OpKind::Embed, || {
-            self.embed_tokens.forward(decoder_input_ids)
+            self.embed_tokens.forward_no_eoi(decoder_input_ids)
         })?;
 
         let has_dec_padding = decoder_attention_mask
@@ -445,15 +630,35 @@ impl T5Gemma2Decoder {
             rope_cache.insert(lt, cs);
         }
 
-        let mut h = embeds;
-        for layer in &self.layers {
+        if self.layers.is_empty() {
+            return trace_tensor_op(hook, "decoder", None, None, OpKind::FinalNorm, || {
+                self.norm.forward(&embeds)
+            });
+        }
+        let mut res = embeds;
+        let mut normed = trace_tensor_op(
+            hook,
+            "decoder",
+            Some(0),
+            Some(self.layers[0].layer_type.is_sliding()),
+            OpKind::PreAttnNorm,
+            || self.layers[0].pre_self_attn_layernorm.forward(&res),
+        )?;
+        for (i, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_cache[&layer.layer_type];
             let mask = masks.as_ref().map(|m| match layer.layer_type {
                 LayerType::FullAttention => &m.full,
                 LayerType::SlidingAttention => &m.sliding,
             });
-            h = layer.forward_with_hook(
-                &h,
+            let next_norm = if i + 1 < self.layers.len() {
+                &self.layers[i + 1].pre_self_attn_layernorm
+            } else {
+                &self.norm
+            };
+            (res, normed) = layer.forward_fused_with_hook(
+                &res,
+                &normed,
+                next_norm,
                 encoder_hidden_states,
                 cos,
                 sin,
@@ -461,10 +666,16 @@ impl T5Gemma2Decoder {
                 cache.as_deref_mut(),
                 hook,
             )?;
+            if i + 1 < self.layers.len()
+                && hook.wants_tensor_tap("decoder", Some(i + 1), OpKind::PreAttnNorm)
+            {
+                hook.on_tensor_tap("decoder", Some(i + 1), OpKind::PreAttnNorm, &normed);
+            }
         }
-        trace_tensor_op(hook, "decoder", None, None, OpKind::FinalNorm, || {
-            self.norm.forward(&h)
-        })
+        if hook.wants_tensor_tap("decoder", None, OpKind::FinalNorm) {
+            hook.on_tensor_tap("decoder", None, OpKind::FinalNorm, &normed);
+        }
+        Ok(normed)
     }
 
     pub fn forward(

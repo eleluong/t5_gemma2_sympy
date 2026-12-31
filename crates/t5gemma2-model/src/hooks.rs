@@ -25,6 +25,7 @@ pub enum OpKind {
     PostAttnNorm,
     PreMlpNorm,
     Mlp,
+    MlpDownInput,
     PostMlpNorm,
     FinalNorm,
     LmHead,
@@ -51,6 +52,7 @@ impl OpKind {
             Self::PostAttnNorm => "post_attn_norm",
             Self::PreMlpNorm => "pre_mlp_norm",
             Self::Mlp => "mlp",
+            Self::MlpDownInput => "mlp_down_input",
             Self::PostMlpNorm => "post_mlp_norm",
             Self::FinalNorm => "final_norm",
             Self::LmHead => "lm_head",
@@ -156,26 +158,53 @@ impl ModelHook for SummaryCollector {
     }
 }
 
+pub trait PrimaryTensor {
+    fn primary_tensor(&self) -> &Tensor;
+}
+
+impl PrimaryTensor for Tensor {
+    #[inline(always)]
+    fn primary_tensor(&self) -> &Tensor {
+        self
+    }
+}
+
+impl PrimaryTensor for (Tensor, Tensor) {
+    #[inline(always)]
+    fn primary_tensor(&self) -> &Tensor {
+        &self.0
+    }
+}
+
+impl PrimaryTensor for (Tensor, Tensor, Tensor) {
+    #[inline(always)]
+    fn primary_tensor(&self) -> &Tensor {
+        &self.0
+    }
+}
+
 #[inline(always)]
-pub fn trace_tensor_op<H, F>(
+pub fn trace_tensor_op<H, T, F>(
     hook: &mut H,
     pass: &'static str,
     layer_idx: Option<usize>,
     is_sliding: Option<bool>,
     op: OpKind,
     f: F,
-) -> Result<Tensor>
+) -> Result<T>
 where
     H: ModelHook,
-    F: FnOnce() -> Result<Tensor>,
+    T: PrimaryTensor,
+    F: FnOnce() -> Result<T>,
 {
     if !hook.is_enabled() {
         return f();
     }
     let t0 = Instant::now();
     let out = f()?;
+    let primary = out.primary_tensor();
     if hook.sync_per_op() {
-        let _ = out.device().synchronize();
+        let _ = primary.device().synchronize();
     }
     let dur = t0.elapsed().as_micros() as u64;
     hook.on_op(OpEvent {
@@ -184,11 +213,11 @@ where
         is_sliding,
         op,
         duration_us: dur,
-        shape: out.dims().to_vec(),
-        dtype: dtype_name(out.dtype()),
+        shape: primary.dims().to_vec(),
+        dtype: dtype_name(primary.dtype()),
     });
     if hook.wants_tensor_tap(pass, layer_idx, op) {
-        hook.on_tensor_tap(pass, layer_idx, op, &out);
+        hook.on_tensor_tap(pass, layer_idx, op, primary);
     }
     Ok(out)
 }

@@ -3,11 +3,13 @@ use std::collections::HashMap;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::VarBuilder;
 
+use crate::calibrate::{scale_linear_weight_cols, CalibrationScales};
 use crate::config::{LayerType, T5Gemma2EncoderConfig, T5Gemma2TextConfig};
 use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
 use crate::layers::{
-    apply_rotary_pos_emb, attention_forward_with_window, SlidingWindow, T5Gemma2Mlp,
-    T5Gemma2RmsNorm, T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
+    attention_forward_with_window, fused_post_rmsnorm_add_pre_rmsnorm,
+    fused_qkv_split_qknorm_rope, SlidingWindow, T5Gemma2Mlp, T5Gemma2RmsNorm,
+    T5Gemma2RotaryEmbedding, T5Gemma2ScaledWordEmbedding,
 };
 use crate::masks::build_encoder_masks;
 use crate::quant::{LinearLayer, QuantMode};
@@ -15,9 +17,7 @@ use crate::vision::{SiglipVisionModel, T5Gemma2MultiModalProjector};
 
 #[derive(Debug, Clone)]
 struct T5Gemma2SelfAttention {
-    q_proj: LinearLayer,
-    k_proj: LinearLayer,
-    v_proj: LinearLayer,
+    qkv_proj: LinearLayer,
     o_proj: LinearLayer,
     q_norm: T5Gemma2RmsNorm,
     k_norm: T5Gemma2RmsNorm,
@@ -36,45 +36,45 @@ impl T5Gemma2SelfAttention {
         config: &T5Gemma2TextConfig,
         layer_idx: usize,
         quant_mode: QuantMode,
+        input_scales: Option<&[f32]>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
         let head_dim = config.head_dim;
         let num_heads = config.num_attention_heads;
         let num_kv_heads = config.num_key_value_heads;
-        let q_proj = LinearLayer::load(
-            config.hidden_size,
-            num_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("q_proj"),
-        )?;
-        let k_proj = LinearLayer::load(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("k_proj"),
-        )?;
-        let v_proj = LinearLayer::load(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            config.attention_bias,
-            quant_mode,
-            vb.pp("v_proj"),
-        )?;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let q_w = vb.pp("q_proj").get((q_dim, config.hidden_size), "weight")?;
+        let k_w = vb.pp("k_proj").get((kv_dim, config.hidden_size), "weight")?;
+        let v_w = vb.pp("v_proj").get((kv_dim, config.hidden_size), "weight")?;
+        let mut qkv_w = Tensor::cat(&[&q_w, &k_w, &v_w], 0)?;
+        if let Some(s) = input_scales {
+            qkv_w = scale_linear_weight_cols(&qkv_w, s)?;
+        }
+        let qkv_b = if config.attention_bias {
+            let q_b = vb.pp("q_proj").get(q_dim, "bias")?;
+            let k_b = vb.pp("k_proj").get(kv_dim, "bias")?;
+            let v_b = vb.pp("v_proj").get(kv_dim, "bias")?;
+            Some(Tensor::cat(&[&q_b, &k_b, &v_b], 0)?)
+        } else {
+            None
+        };
+        let qkv_proj = LinearLayer::from_dense_weight(qkv_w, qkv_b, quant_mode, target_device)?;
         let o_proj = LinearLayer::load(
-            num_heads * head_dim,
+            q_dim,
             config.hidden_size,
             config.attention_bias,
             quant_mode,
+            target_device,
             vb.pp("o_proj"),
         )?;
-        let q_norm = T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("q_norm"))?;
-        let k_norm = T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("k_norm"))?;
+        let q_norm =
+            T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, target_device, vb.pp("q_norm"))?;
+        let k_norm =
+            T5Gemma2RmsNorm::load(head_dim, config.rms_norm_eps, target_device, vb.pp("k_norm"))?;
         Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
+            qkv_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -100,29 +100,21 @@ impl T5Gemma2SelfAttention {
     ) -> Result<Tensor> {
         let (b, l, _) = xs.dims3()?;
         let is_sliding = Some(self.layer_type.is_sliding());
-        let q = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::QkvProj, || {
-            self.q_proj
-                .forward(xs)?
-                .reshape((b, l, self.num_heads, self.head_dim))?
-                .transpose(1, 2)
+        let qkv = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::QkvProj, || {
+            self.qkv_proj.forward(xs)
         })?;
-        let k = self
-            .k_proj
-            .forward(xs)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = self
-            .v_proj
-            .forward(xs)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let q = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::QkNorm, || {
-            self.q_norm.forward(&q)
+        let (q, k, v) = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::QkNorm, || {
+            fused_qkv_split_qknorm_rope(
+                &qkv,
+                &self.q_norm,
+                &self.k_norm,
+                cos,
+                sin,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            )
         })?;
-        let k = self.k_norm.forward(&k)?;
-
-        let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
         let attn = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::AttnCore, || {
             attention_forward_with_window(
                 &q,
@@ -162,29 +154,79 @@ impl T5Gemma2EncoderLayer {
         config: &T5Gemma2TextConfig,
         layer_idx: usize,
         quant_mode: QuantMode,
+        calibration: Option<&CalibrationScales>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let self_attn =
-            T5Gemma2SelfAttention::load(config, layer_idx, quant_mode, vb.pp("self_attn"))?;
-        let pre_self_attn_layernorm = T5Gemma2RmsNorm::load(
+        let attn_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&format!("encoder.layers.{layer_idx}.pre_attn")))
+        } else {
+            None
+        };
+        let mlp_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&format!("encoder.layers.{layer_idx}.pre_mlp")))
+        } else {
+            None
+        };
+        let down_key = format!("encoder.layers.{layer_idx}.mlp_down");
+        let down_scales = if quant_mode.is_quantized() {
+            calibration.and_then(|c| c.get(&down_key))
+        } else {
+            None
+        };
+        let layer_type = config.layer_type(layer_idx);
+        let (attn_quant, gate_up_quant, down_quant) = if matches!(quant_mode, QuantMode::Mixed) {
+            let is_sensitive = layer_idx == 0
+                || layer_idx + 1 == config.num_hidden_layers
+                || layer_type == LayerType::FullAttention;
+            let down_promoted = calibration.map(|c| c.is_promoted_to_q8(&down_key)).unwrap_or(false);
+            let gu_q = if is_sensitive { QuantMode::Q8_0 } else { QuantMode::Q4K };
+            let dn_q = if is_sensitive || down_promoted { QuantMode::Q8_0 } else { QuantMode::Q4K };
+            (QuantMode::Q8_0, gu_q, dn_q)
+        } else {
+            (quant_mode, quant_mode, quant_mode)
+        };
+        let self_attn = T5Gemma2SelfAttention::load(
+            config,
+            layer_idx,
+            attn_quant,
+            attn_scales,
+            target_device,
+            vb.pp("self_attn"),
+        )?;
+        let pre_self_attn_layernorm = T5Gemma2RmsNorm::load_scaled(
             config.hidden_size,
             config.rms_norm_eps,
+            attn_scales,
+            target_device,
             vb.pp("pre_self_attn_layernorm"),
         )?;
         let post_self_attn_layernorm = T5Gemma2RmsNorm::load(
             config.hidden_size,
             config.rms_norm_eps,
+            target_device,
             vb.pp("post_self_attn_layernorm"),
         )?;
-        let mlp = T5Gemma2Mlp::load(config, quant_mode, vb.pp("mlp"))?;
-        let pre_feedforward_layernorm = T5Gemma2RmsNorm::load(
+        let mlp = T5Gemma2Mlp::load_scaled(
+            config,
+            gate_up_quant,
+            down_quant,
+            mlp_scales,
+            down_scales,
+            target_device,
+            vb.pp("mlp"),
+        )?;
+        let pre_feedforward_layernorm = T5Gemma2RmsNorm::load_scaled(
             config.hidden_size,
             config.rms_norm_eps,
+            mlp_scales,
+            target_device,
             vb.pp("pre_feedforward_layernorm"),
         )?;
         let post_feedforward_layernorm = T5Gemma2RmsNorm::load(
             config.hidden_size,
             config.rms_norm_eps,
+            target_device,
             vb.pp("post_feedforward_layernorm"),
         )?;
         Ok(Self {
@@ -199,35 +241,67 @@ impl T5Gemma2EncoderLayer {
         })
     }
 
-    fn forward_with_hook<H: ModelHook>(
+    /// Run one encoder layer given `(residual, pre_attn_normed)` and the next norm
+    /// (`next_layer.pre_self_attn_layernorm` or final `encoder.norm`), returning
+    /// `(new_residual, next_normed)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_fused_with_hook<H: ModelHook>(
         &self,
-        xs: &Tensor,
+        res: &Tensor,
+        normed_in: &Tensor,
+        next_norm: &T5Gemma2RmsNorm,
         cos: &Tensor,
         sin: &Tensor,
         mask: Option<&Tensor>,
         window: Option<SlidingWindow>,
         hook: &mut H,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Tensor)> {
         let is_sliding = Some(self.layer_type.is_sliding());
-        let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PreAttnNorm, || {
-            self.pre_self_attn_layernorm.forward(xs)
-        })?;
-        let h = self.self_attn.forward_with_hook(&h, cos, sin, mask, window, hook)?;
-        let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PostAttnNorm, || {
-            self.post_self_attn_layernorm.forward(&h)
-        })?;
-        let xs = (xs + h)?;
-
-        let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PreMlpNorm, || {
-            self.pre_feedforward_layernorm.forward(&xs)
-        })?;
-        let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::Mlp, || {
-            self.mlp.forward(&h)
-        })?;
-        let h = trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::PostMlpNorm, || {
-            self.post_feedforward_layernorm.forward(&h)
-        })?;
-        xs + h
+        let attn_out = self
+            .self_attn
+            .forward_with_hook(normed_in, cos, sin, mask, window, hook)?;
+        let (res_mid, mlp_in) = trace_tensor_op(
+            hook,
+            "encoder",
+            Some(self.layer_idx),
+            is_sliding,
+            OpKind::PostAttnNorm,
+            || {
+                fused_post_rmsnorm_add_pre_rmsnorm(
+                    res,
+                    &attn_out,
+                    &self.post_self_attn_layernorm,
+                    &self.pre_feedforward_layernorm,
+                )
+            },
+        )?;
+        if hook.wants_tensor_tap("encoder", Some(self.layer_idx), OpKind::PreMlpNorm) {
+            hook.on_tensor_tap("encoder", Some(self.layer_idx), OpKind::PreMlpNorm, &mlp_in);
+        }
+        let mlp_out = if hook.wants_tensor_tap("encoder", Some(self.layer_idx), OpKind::MlpDownInput) {
+            let (out, down_in) = self.mlp.forward_with_down_in(&mlp_in)?;
+            hook.on_tensor_tap("encoder", Some(self.layer_idx), OpKind::MlpDownInput, &down_in);
+            out
+        } else {
+            trace_tensor_op(hook, "encoder", Some(self.layer_idx), is_sliding, OpKind::Mlp, || {
+                self.mlp.forward(&mlp_in)
+            })?
+        };
+        trace_tensor_op(
+            hook,
+            "encoder",
+            Some(self.layer_idx),
+            is_sliding,
+            OpKind::PostMlpNorm,
+            || {
+                fused_post_rmsnorm_add_pre_rmsnorm(
+                    &res_mid,
+                    &mlp_out,
+                    &self.post_feedforward_layernorm,
+                    next_norm,
+                )
+            },
+        )
     }
 }
 
@@ -246,6 +320,9 @@ impl T5Gemma2TextEncoder {
         config: &T5Gemma2TextConfig,
         eoi_token_index: u32,
         quant_mode: QuantMode,
+        offload_embed_to_cpu: bool,
+        calibration: Option<&CalibrationScales>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<(Self, Option<Tensor>)> {
         let embed_scale = (config.hidden_size as f64).sqrt();
@@ -254,7 +331,8 @@ impl T5Gemma2TextEncoder {
             config.hidden_size,
             embed_scale,
             eoi_token_index,
-            quant_mode,
+            offload_embed_to_cpu,
+            target_device,
             vb.pp("embed_tokens"),
         )?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -263,11 +341,18 @@ impl T5Gemma2TextEncoder {
                 config,
                 i,
                 quant_mode,
+                calibration,
+                target_device,
                 vb.pp(format!("layers.{i}")),
             )?);
         }
-        let norm = T5Gemma2RmsNorm::load(config.hidden_size, config.rms_norm_eps, vb.pp("norm"))?;
-        let rotary_emb = T5Gemma2RotaryEmbedding::new(config, vb.device())?;
+        let norm = T5Gemma2RmsNorm::load(
+            config.hidden_size,
+            config.rms_norm_eps,
+            target_device,
+            vb.pp("norm"),
+        )?;
+        let rotary_emb = T5Gemma2RotaryEmbedding::new(config, target_device)?;
         Ok((
             Self {
                 config: config.clone(),
@@ -290,9 +375,7 @@ impl T5Gemma2TextEncoder {
             .layers
             .iter()
             .map(|l| {
-                l.self_attn.q_proj.weight_bytes()
-                    + l.self_attn.k_proj.weight_bytes()
-                    + l.self_attn.v_proj.weight_bytes()
+                l.self_attn.qkv_proj.weight_bytes()
                     + l.self_attn.o_proj.weight_bytes()
                     + l.mlp.weight_bytes()
             })
@@ -306,9 +389,7 @@ impl T5Gemma2TextEncoder {
             .layers
             .iter()
             .map(|l| {
-                l.self_attn.q_proj.weight_bytes()
-                    + l.self_attn.k_proj.weight_bytes()
-                    + l.self_attn.v_proj.weight_bytes()
+                l.self_attn.qkv_proj.weight_bytes()
                     + l.self_attn.o_proj.weight_bytes()
                     + l.mlp.weight_bytes()
             })
@@ -373,18 +454,51 @@ impl T5Gemma2TextEncoder {
             rope_cache.insert(lt, cs);
         }
 
-        let mut h = inputs_embeds.clone();
-        for layer in &self.layers {
+        if self.layers.is_empty() {
+            return trace_tensor_op(hook, "encoder", None, None, OpKind::FinalNorm, || {
+                self.norm.forward(inputs_embeds)
+            });
+        }
+        let mut res = inputs_embeds.clone();
+        let mut normed = trace_tensor_op(
+            hook,
+            "encoder",
+            Some(0),
+            Some(self.layers[0].layer_type.is_sliding()),
+            OpKind::PreAttnNorm,
+            || self.layers[0].pre_self_attn_layernorm.forward(&res),
+        )?;
+        for (i, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_cache[&layer.layer_type];
             let (mask, window) = match layer.layer_type {
                 LayerType::FullAttention => (masks.full.as_ref(), None),
                 LayerType::SlidingAttention => (masks.sliding.as_ref(), sliding_window_bounds),
             };
-            h = layer.forward_with_hook(&h, cos, sin, mask, window, hook)?;
+            let next_norm = if i + 1 < self.layers.len() {
+                &self.layers[i + 1].pre_self_attn_layernorm
+            } else {
+                &self.norm
+            };
+            (res, normed) = layer.forward_fused_with_hook(
+                &res,
+                &normed,
+                next_norm,
+                cos,
+                sin,
+                mask,
+                window,
+                hook,
+            )?;
+            if i + 1 < self.layers.len()
+                && hook.wants_tensor_tap("encoder", Some(i + 1), OpKind::PreAttnNorm)
+            {
+                hook.on_tensor_tap("encoder", Some(i + 1), OpKind::PreAttnNorm, &normed);
+            }
         }
-        trace_tensor_op(hook, "encoder", None, None, OpKind::FinalNorm, || {
-            self.norm.forward(&h)
-        })
+        if hook.wants_tensor_tap("encoder", None, OpKind::FinalNorm) {
+            hook.on_tensor_tap("encoder", None, OpKind::FinalNorm, &normed);
+        }
+        Ok(normed)
     }
 }
 
@@ -403,7 +517,10 @@ impl T5Gemma2Encoder {
         config: &T5Gemma2EncoderConfig,
         eoi_token_index: u32,
         quant_mode: QuantMode,
+        offload_embed_to_cpu: bool,
         load_vision: bool,
+        calibration: Option<&CalibrationScales>,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<(Self, Option<Tensor>)> {
         let text_vb = if vb.contains_tensor("text_model.embed_tokens.weight") {
@@ -411,8 +528,15 @@ impl T5Gemma2Encoder {
         } else {
             vb.clone()
         };
-        let (text_model, raw_embed_weight) =
-            T5Gemma2TextEncoder::load(&config.text_config, eoi_token_index, quant_mode, text_vb)?;
+        let (text_model, raw_embed_weight) = T5Gemma2TextEncoder::load(
+            &config.text_config,
+            eoi_token_index,
+            quant_mode,
+            offload_embed_to_cpu,
+            calibration,
+            target_device,
+            text_vb,
+        )?;
         let (vision_tower, multi_modal_projector) = if load_vision {
             if let Some(ref vc) = config.vision_config {
                 if vb.contains_tensor("vision_tower.vision_model.embeddings.position_embedding.weight")
@@ -489,7 +613,11 @@ impl T5Gemma2Encoder {
         hook: &mut H,
     ) -> Result<Tensor> {
         let mut embeds = trace_tensor_op(hook, "encoder", None, None, OpKind::Embed, || {
-            self.text_model.embed_tokens().forward(input_ids)
+            if pixel_values.is_none() && !self.has_vision() {
+                self.text_model.embed_tokens().forward_no_eoi(input_ids)
+            } else {
+                self.text_model.embed_tokens().forward(input_ids)
+            }
         })?;
 
         if let Some(pixels) = pixel_values {

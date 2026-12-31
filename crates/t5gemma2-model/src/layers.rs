@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
 use candle_core::{DType, Device, Module, Result, Tensor, D};
-use candle_nn::{embedding, ops::sdpa, Embedding, VarBuilder};
+use candle_nn::{ops::sdpa, Embedding, VarBuilder};
 
+use crate::calibrate::{
+    inv_scale_linear_weight_rows, scale_gemma_rmsnorm_weight, scale_linear_weight_cols,
+};
 use crate::config::{LayerType, T5Gemma2TextConfig};
-use crate::quant::{EmbeddingLayer, Int8Embedding, LinearLayer, QuantMode};
+use crate::quant::{CpuBf16Embedding, EmbeddingLayer, LinearLayer, QuantMode};
 
 /// Gemma-style RMSNorm: computes in F32 and scales by `(1.0 + weight)`,
 /// matching `T5Gemma2RMSNorm` in Hugging Face `modeling_t5gemma2.py`.
@@ -19,18 +22,51 @@ impl T5Gemma2RmsNorm {
         Self { weight, eps }
     }
 
-    pub fn load(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
-        let weight = vb.get(size, "weight")?;
+    pub fn load(size: usize, eps: f64, target_device: &Device, vb: VarBuilder) -> Result<Self> {
+        Self::load_scaled(size, eps, None, target_device, vb)
+    }
+
+    pub fn load_scaled(
+        size: usize,
+        eps: f64,
+        inv_scales: Option<&[f32]>,
+        target_device: &Device,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let mut weight = vb.get(size, "weight")?;
+        if let Some(s) = inv_scales {
+            weight = scale_gemma_rmsnorm_weight(&weight, s)?;
+        }
+        let weight = weight.to_device(target_device)?;
         Ok(Self { weight, eps })
     }
 
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
+
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
 }
 
 impl Module for T5Gemma2RmsNorm {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal()
+            && crate::metal_fused::metal_fused_enabled()
+            && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        {
+            return crate::metal_fused::fused_gemma_rmsnorm(xs, &self.weight, self.eps);
+        }
+        #[cfg(feature = "cuda")]
+        if xs.device().is_cuda()
+            && crate::cuda_fused::cuda_fused_enabled()
+            && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        {
+            return crate::cuda_fused::fused_gemma_rmsnorm(xs, &self.weight, self.eps);
+        }
+
         let input_dtype = xs.dtype();
         let x_f32 = xs.to_dtype(DType::F32)?;
         let variance = x_f32.sqr()?.mean_keepdim(D::Minus1)?;
@@ -43,6 +79,43 @@ impl Module for T5Gemma2RmsNorm {
             Ok(out)
         }
     }
+}
+
+/// Fused `post_norm(branch) + residual` followed by `pre_norm(new_residual)`.
+/// Returns `(new_residual, pre_normed)`.
+pub fn fused_post_rmsnorm_add_pre_rmsnorm(
+    residual: &Tensor,
+    branch: &Tensor,
+    post_norm: &T5Gemma2RmsNorm,
+    pre_norm: &T5Gemma2RmsNorm,
+) -> Result<(Tensor, Tensor)> {
+    let eps_match = (post_norm.eps() - pre_norm.eps()).abs() <= 1e-12;
+    if eps_match && matches!(residual.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        #[cfg(feature = "metal")]
+        if residual.device().is_metal() && crate::metal_fused::metal_fused_enabled() {
+            return crate::metal_fused::fused_post_rmsnorm_add_pre_rmsnorm(
+                residual,
+                branch,
+                post_norm.weight(),
+                pre_norm.weight(),
+                post_norm.eps(),
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if residual.device().is_cuda() && crate::cuda_fused::cuda_fused_enabled() {
+            return crate::cuda_fused::fused_post_rmsnorm_add_pre_rmsnorm(
+                residual,
+                branch,
+                post_norm.weight(),
+                pre_norm.weight(),
+                post_norm.eps(),
+            );
+        }
+    }
+    let h = post_norm.forward(branch)?;
+    let new_res = (residual + h)?;
+    let normed = pre_norm.forward(&new_res)?;
+    Ok((new_res, normed))
 }
 
 /// Supported gated MLP activations.
@@ -76,55 +149,118 @@ impl HiddenAct {
 }
 
 /// Gated MLP block: `down_proj(act(gate_proj(x)) * up_proj(x))`.
+///
+/// `gate_proj` and `up_proj` are fused into a single `[2 * intermediate_size, hidden_size]`
+/// projection (`gate_up_proj`) for both dense and quantized execution, followed by a fused
+/// GeGLU/SwiGLU kernel on Metal/CUDA.
 #[derive(Debug, Clone)]
 pub struct T5Gemma2Mlp {
-    gate_proj: LinearLayer,
-    up_proj: LinearLayer,
+    gate_up_proj: LinearLayer,
     down_proj: LinearLayer,
+    intermediate_size: usize,
     act: HiddenAct,
 }
 
 impl T5Gemma2Mlp {
-    pub fn load(config: &T5Gemma2TextConfig, quant_mode: QuantMode, vb: VarBuilder) -> Result<Self> {
-        let gate_proj = LinearLayer::load(
-            config.hidden_size,
-            config.intermediate_size,
-            false,
-            quant_mode,
-            vb.pp("gate_proj"),
-        )?;
-        let up_proj = LinearLayer::load(
-            config.hidden_size,
-            config.intermediate_size,
-            false,
-            quant_mode,
-            vb.pp("up_proj"),
-        )?;
-        let down_proj = LinearLayer::load(
-            config.intermediate_size,
-            config.hidden_size,
-            false,
-            quant_mode,
-            vb.pp("down_proj"),
-        )?;
+    pub fn load(
+        config: &T5Gemma2TextConfig,
+        quant_mode: QuantMode,
+        target_device: &Device,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_scaled(config, quant_mode, quant_mode, None, None, target_device, vb)
+    }
+
+    pub fn load_scaled(
+        config: &T5Gemma2TextConfig,
+        gate_up_quant: QuantMode,
+        down_quant: QuantMode,
+        input_scales: Option<&[f32]>,
+        down_scales: Option<&[f32]>,
+        target_device: &Device,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let gate_w = vb
+            .pp("gate_proj")
+            .get((config.intermediate_size, config.hidden_size), "weight")?;
+        let mut up_w = vb
+            .pp("up_proj")
+            .get((config.intermediate_size, config.hidden_size), "weight")?;
+        if let Some(ds) = down_scales {
+            // Exact AWQ folding across GeGLU: (act(gate) * (up / ds)) @ (W_down * ds)^T
+            up_w = inv_scale_linear_weight_rows(&up_w, ds)?;
+        }
+        let mut gate_up_w = Tensor::cat(&[&gate_w, &up_w], 0)?;
+        if let Some(s) = input_scales {
+            gate_up_w = scale_linear_weight_cols(&gate_up_w, s)?;
+        }
+        let gate_up_proj =
+            LinearLayer::from_dense_weight(gate_up_w, None, gate_up_quant, target_device)?;
+        let mut down_w = vb
+            .pp("down_proj")
+            .get((config.hidden_size, config.intermediate_size), "weight")?;
+        if let Some(ds) = down_scales {
+            down_w = scale_linear_weight_cols(&down_w, ds)?;
+        }
+        let down_proj =
+            LinearLayer::from_dense_weight(down_w, None, down_quant, target_device)?;
         Ok(Self {
-            gate_proj,
-            up_proj,
+            gate_up_proj,
             down_proj,
+            intermediate_size: config.intermediate_size,
             act: HiddenAct::parse(&config.hidden_activation),
         })
     }
 
     pub fn weight_bytes(&self) -> usize {
-        self.gate_proj.weight_bytes() + self.up_proj.weight_bytes() + self.down_proj.weight_bytes()
+        self.gate_up_proj.weight_bytes() + self.down_proj.weight_bytes()
+    }
+
+    fn compute_gated_hidden(&self, xs: &Tensor) -> Result<Tensor> {
+        let gate_up = self.gate_up_proj.forward(xs)?;
+        if matches!(gate_up.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+            #[cfg(feature = "metal")]
+            if gate_up.device().is_metal() && crate::metal_fused::metal_fused_enabled() {
+                match self.act {
+                    HiddenAct::GeluPytorchTanh => {
+                        return crate::metal_fused::fused_geglu_tanh(&gate_up);
+                    }
+                    HiddenAct::Silu => {
+                        return crate::metal_fused::fused_swiglu(&gate_up);
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(feature = "cuda")]
+            if gate_up.device().is_cuda() && crate::cuda_fused::cuda_fused_enabled() {
+                match self.act {
+                    HiddenAct::GeluPytorchTanh => {
+                        return crate::cuda_fused::fused_geglu_tanh(&gate_up);
+                    }
+                    HiddenAct::Silu => {
+                        return crate::cuda_fused::fused_swiglu(&gate_up);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let gate = gate_up.narrow(D::Minus1, 0, self.intermediate_size)?;
+        let up = gate_up.narrow(D::Minus1, self.intermediate_size, self.intermediate_size)?;
+        self.act.apply(&gate)? * up
+    }
+
+    /// Forward returning `(mlp_out, gated_hidden)` for AWQ `down_proj` input calibration.
+    pub fn forward_with_down_in(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
+        let hidden = self.compute_gated_hidden(xs)?;
+        let out = self.down_proj.forward(&hidden)?;
+        Ok((out, hidden))
     }
 }
 
 impl Module for T5Gemma2Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = self.act.apply(&self.gate_proj.forward(xs)?)?;
-        let up = self.up_proj.forward(xs)?;
-        self.down_proj.forward(&(gate * up)?)
+        let hidden = self.compute_gated_hidden(xs)?;
+        self.down_proj.forward(&hidden)
     }
 }
 
@@ -174,20 +310,22 @@ impl T5Gemma2ScaledWordEmbedding {
         hidden_size: usize,
         embed_scale: f64,
         eoi_token_index: u32,
-        quant_mode: QuantMode,
+        offload_to_cpu: bool,
+        target_device: &Device,
         vb: VarBuilder,
     ) -> Result<(Self, Option<Tensor>)> {
-        let emb = embedding(vocab_size, hidden_size, vb.clone())?;
-        let raw_weight = emb.embeddings().clone();
+        let raw_weight = vb.get((vocab_size, hidden_size), "weight")?;
+        let out_dtype = raw_weight.dtype();
         let eoi_embedding = vb
             .get(hidden_size, "eoi_embedding")
-            .or_else(|_| Tensor::zeros(hidden_size, raw_weight.dtype(), raw_weight.device()))?;
-        if quant_mode.is_quantized() {
-            let int8_emb =
-                Int8Embedding::from_dense(&raw_weight, raw_weight.dtype(), raw_weight.device())?;
+            .or_else(|_| Tensor::zeros(hidden_size, out_dtype, &Device::Cpu))?
+            .to_device(target_device)?;
+        if offload_to_cpu {
+            // Exact BF16 lookup on CPU: 0 GPU VRAM and zero embedding quantization drift.
+            let cpu_emb = CpuBf16Embedding::from_dense(&raw_weight, out_dtype, target_device)?;
             Ok((
                 Self {
-                    embedding: EmbeddingLayer::Int8(int8_emb),
+                    embedding: EmbeddingLayer::CpuBf16(cpu_emb),
                     embed_scale,
                     eoi_token_index,
                     eoi_embedding,
@@ -195,6 +333,8 @@ impl T5Gemma2ScaledWordEmbedding {
                 Some(raw_weight),
             ))
         } else {
+            let gpu_w = raw_weight.to_device(target_device)?;
+            let emb = Embedding::new(gpu_w, hidden_size);
             Ok((
                 Self {
                     embedding: EmbeddingLayer::Dense(emb),
@@ -229,6 +369,11 @@ impl T5Gemma2ScaledWordEmbedding {
 
     pub fn gpu_weight_bytes(&self) -> usize {
         self.embedding.gpu_weight_bytes()
+    }
+
+    /// Fast text-only embedding lookup that skips the multimodal `eoi_token_index` GPU→CPU sync.
+    pub fn forward_no_eoi(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.embedding.forward(input_ids)? * self.embed_scale
     }
 
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -416,6 +561,148 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     let x1 = x.narrow(D::Minus1, 0, half)?;
     let x2 = x.narrow(D::Minus1, half, half)?;
     Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
+}
+
+/// Fused QKV split + Gemma `(1 + w)` QK-RMSNorm + NeoX RoPE over a combined
+/// `qkv` tensor of shape `[B, L, (num_heads + 2 * num_kv_heads) * head_dim]`.
+/// Returns `(q, k, v)` of shapes `[B, Hq, L, D]`, `[B, Hkv, L, D]`, `[B, Hkv, L, D]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qkv_split_qknorm_rope(
+    qkv: &Tensor,
+    q_norm: &T5Gemma2RmsNorm,
+    k_norm: &T5Gemma2RmsNorm,
+    cos: &Tensor,
+    sin: &Tensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let eps_match = (q_norm.eps() - k_norm.eps()).abs() <= 1e-12;
+    if eps_match && matches!(qkv.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        #[cfg(feature = "metal")]
+        if qkv.device().is_metal() && crate::metal_fused::metal_fused_enabled() {
+            return crate::metal_fused::fused_qkv_split_qknorm_rope(
+                qkv,
+                q_norm.weight(),
+                k_norm.weight(),
+                cos,
+                sin,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                q_norm.eps(),
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if qkv.device().is_cuda() && crate::cuda_fused::cuda_fused_enabled() {
+            return crate::cuda_fused::fused_qkv_split_qknorm_rope(
+                qkv,
+                q_norm.weight(),
+                k_norm.weight(),
+                cos,
+                sin,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                q_norm.eps(),
+            );
+        }
+    }
+
+    let (b, l, _) = qkv.dims3()?;
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let q = qkv
+        .narrow(2, 0, q_dim)?
+        .reshape((b, l, num_heads, head_dim))?
+        .transpose(1, 2)?;
+    let k = qkv
+        .narrow(2, q_dim, kv_dim)?
+        .reshape((b, l, num_kv_heads, head_dim))?
+        .transpose(1, 2)?;
+    let v = qkv
+        .narrow(2, q_dim + kv_dim, kv_dim)?
+        .reshape((b, l, num_kv_heads, head_dim))?
+        .transpose(1, 2)?;
+    let q = q_norm.forward(&q)?;
+    let k = k_norm.forward(&k)?;
+    let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
+    Ok((q, k, v))
+}
+
+/// Returns `true` if a fused direct-KV-write QKV+QK-norm+RoPE kernel is available for `qkv`.
+pub fn can_use_fused_qkv_direct_kv_write(
+    qkv: &Tensor,
+    q_norm: &T5Gemma2RmsNorm,
+    k_norm: &T5Gemma2RmsNorm,
+) -> bool {
+    let eps_match = (q_norm.eps() - k_norm.eps()).abs() <= 1e-12;
+    if !eps_match || !matches!(qkv.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+        return false;
+    }
+    #[cfg(feature = "metal")]
+    if qkv.device().is_metal() && crate::metal_fused::metal_fused_enabled() {
+        return true;
+    }
+    #[cfg(feature = "cuda")]
+    if qkv.device().is_cuda() && crate::cuda_fused::cuda_fused_enabled() {
+        return true;
+    }
+    false
+}
+
+/// Fused QKV split + Gemma `(1 + w)` QK-RMSNorm + NeoX RoPE writing K and V directly into
+/// pre-allocated `k_buf`/`v_buf` at `kv_write_off`, returning `q` of shape `[B, Hq, L, D]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qkv_split_qknorm_rope_into_kv(
+    qkv: &Tensor,
+    q_norm: &T5Gemma2RmsNorm,
+    k_norm: &T5Gemma2RmsNorm,
+    cos: &Tensor,
+    sin: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    kv_write_off: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if qkv.device().is_metal() && crate::metal_fused::metal_fused_enabled() {
+        return crate::metal_fused::fused_qkv_split_qknorm_rope_into_kv(
+            qkv,
+            q_norm.weight(),
+            k_norm.weight(),
+            cos,
+            sin,
+            k_buf,
+            v_buf,
+            kv_write_off,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            q_norm.eps(),
+        );
+    }
+    #[cfg(feature = "cuda")]
+    if qkv.device().is_cuda() && crate::cuda_fused::cuda_fused_enabled() {
+        return crate::cuda_fused::fused_qkv_split_qknorm_rope_into_kv(
+            qkv,
+            q_norm.weight(),
+            k_norm.weight(),
+            cos,
+            sin,
+            k_buf,
+            v_buf,
+            kv_write_off,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            q_norm.eps(),
+        );
+    }
+    let _ = (qkv, q_norm, k_norm, cos, sin, k_buf, v_buf, kv_write_off, num_heads, num_kv_heads, head_dim);
+    candle_core::bail!("fused_qkv_split_qknorm_rope_into_kv called without active GPU fusion backend")
 }
 
 /// Expand key/value heads for Grouped-Query Attention:

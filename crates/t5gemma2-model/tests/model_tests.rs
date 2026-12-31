@@ -101,7 +101,7 @@ fn make_tiny_tensors(with_softcap: bool) -> (T5Gemma2Config, HashMap<String, Ten
             seed = seed
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+            let u = ((seed >> 32) as f32) / (u32::MAX as f32);
             data.push((u - 0.5) * 0.16);
         }
         tensors.insert(name, Tensor::from_vec(data, shape, &dev).unwrap());
@@ -195,6 +195,7 @@ fn make_tiny_multimodal_model(
         LoadOptions {
             compute_type: ComputeType::Float32,
             load_vision: true,
+            ..Default::default()
         },
         vb,
     )
@@ -545,6 +546,7 @@ fn test_no_vision_option_skips_vision_tower() {
         LoadOptions {
             compute_type: ComputeType::Float32,
             load_vision: false,
+            ..Default::default()
         },
         vb,
     )
@@ -562,6 +564,7 @@ fn test_quantized_q8_0_q4_0_q4k_full_model_parity() {
         LoadOptions {
             compute_type: ComputeType::Float32,
             load_vision: false,
+            ..Default::default()
         },
         vb_dense,
     )
@@ -575,13 +578,14 @@ fn test_quantized_q8_0_q4_0_q4k_full_model_parity() {
         .to_vec3::<f32>()
         .unwrap();
 
-    for ct in [ComputeType::Q8_0, ComputeType::Q4_0, ComputeType::Q4K] {
+    for ct in [ComputeType::Q8_0, ComputeType::Q4_0, ComputeType::Q4K, ComputeType::Mixed] {
         let vb_q = VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev);
         let qmodel = T5Gemma2ForConditionalGeneration::load_with_options(
             cfg.clone(),
             LoadOptions {
                 compute_type: ct,
                 load_vision: false,
+                ..Default::default()
             },
             vb_q,
         )
@@ -772,7 +776,7 @@ fn test_metal_flash_attention_head_dim_256_parity() {
             seed = seed
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            let u = ((seed >> 33) as f32) / (u32::MAX as f32);
+            let u = ((seed >> 32) as f32) / (u32::MAX as f32);
             data.push((u - 0.5) * 0.5);
         }
         Tensor::from_vec(data, shape, &cpu).unwrap()
@@ -876,6 +880,484 @@ fn test_metal_flash_attention_head_dim_256_parity() {
                 max_diff <= tol,
                 "metal sdpa_vector (k_len={k_len}, softcap={softcap:?}, {dtype:?}) max_diff={max_diff} > {tol}"
             );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+fn det_cpu_tensor(seed_init: u64, shape: &[usize], scale: f32) -> Tensor {
+    let n: usize = shape.iter().product();
+    let mut seed = seed_init;
+    let mut data = Vec::with_capacity(n);
+    for _ in 0..n {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((seed >> 32) as f32) / (u32::MAX as f32);
+        data.push((u - 0.5) * 2.0 * scale);
+    }
+    Tensor::from_vec(data, shape, &Device::Cpu).unwrap()
+}
+
+#[cfg(feature = "metal")]
+fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+    let av = a
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let bv = b
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    assert_eq!(av.len(), bv.len());
+    av.iter()
+        .zip(bv.iter())
+        .map(|(x, y)| {
+            assert!(x.is_finite() && y.is_finite(), "non-finite value: {x}, {y}");
+            (x - y).abs()
+        })
+        .fold(0.0f32, f32::max)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_gemma_rmsnorm_parity() {
+    use t5gemma2_model::metal_fused::fused_gemma_rmsnorm;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let eps = 1e-6;
+    for d in [35usize, 256, 640, 1152] {
+        let x_cpu = det_cpu_tensor(11 + d as u64, &[2, 5, d], 1.5);
+        let w_cpu = det_cpu_tensor(29 + d as u64, &[d], 0.3);
+        let ref_out = T5Gemma2RmsNorm::new(w_cpu.clone(), eps)
+            .forward(&x_cpu)
+            .unwrap();
+
+        for (dtype, tol) in [(DType::F32, 1e-5f32), (DType::F16, 5e-3f32), (DType::BF16, 3e-2f32)] {
+            let x_m = x_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let w_m = w_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let got = fused_gemma_rmsnorm(&x_m, &w_m, eps).unwrap();
+            let diff = max_abs_diff(&ref_out, &got);
+            assert!(
+                diff <= tol,
+                "fused_gemma_rmsnorm (d={d}, {dtype:?}) max_diff={diff} > {tol}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_post_rmsnorm_add_pre_rmsnorm_parity() {
+    use t5gemma2_model::metal_fused::fused_post_rmsnorm_add_pre_rmsnorm;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let eps = 1e-6;
+    for d in [35usize, 640, 1152] {
+        let res_cpu = det_cpu_tensor(101 + d as u64, &[2, 4, d], 1.5);
+        let br_cpu = det_cpu_tensor(202 + d as u64, &[2, 4, d], 1.2);
+        let wp_cpu = det_cpu_tensor(303 + d as u64, &[d], 0.25);
+        let wn_cpu = det_cpu_tensor(404 + d as u64, &[d], 0.25);
+
+        let post = T5Gemma2RmsNorm::new(wp_cpu.clone(), eps);
+        let pre = T5Gemma2RmsNorm::new(wn_cpu.clone(), eps);
+        let ref_res = (&res_cpu + post.forward(&br_cpu).unwrap()).unwrap();
+        let ref_norm = pre.forward(&ref_res).unwrap();
+
+        for (dtype, tol) in [(DType::F32, 1e-5f32), (DType::F16, 1e-2f32), (DType::BF16, 5e-2f32)] {
+            let res_m = res_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let br_m = br_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let wp_m = wp_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let wn_m = wn_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let (got_res, got_norm) =
+                fused_post_rmsnorm_add_pre_rmsnorm(&res_m, &br_m, &wp_m, &wn_m, eps).unwrap();
+            let d_res = max_abs_diff(&ref_res, &got_res);
+            let d_norm = max_abs_diff(&ref_norm, &got_norm);
+            assert!(
+                d_res <= tol && d_norm <= tol,
+                "fused_post_add_pre (d={d}, {dtype:?}) d_res={d_res}, d_norm={d_norm} > {tol}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_geglu_and_swiglu_parity() {
+    use t5gemma2_model::metal_fused::{fused_geglu_tanh, fused_swiglu};
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for inter in [35usize, 2048] {
+        let gu_cpu = det_cpu_tensor(501 + inter as u64, &[2, 4, 2 * inter], 2.0);
+        let gate = gu_cpu.narrow(2, 0, inter).unwrap();
+        let up = gu_cpu.narrow(2, inter, inter).unwrap();
+        let ref_geglu = (gate.gelu().unwrap() * &up).unwrap();
+        let ref_swiglu = (gate.silu().unwrap() * &up).unwrap();
+
+        for (dtype, tol) in [(DType::F32, 1e-5f32), (DType::F16, 1e-2f32), (DType::BF16, 5e-2f32)] {
+            let gu_m = gu_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let got_ge = fused_geglu_tanh(&gu_m).unwrap();
+            let got_sw = fused_swiglu(&gu_m).unwrap();
+            let d_ge = max_abs_diff(&ref_geglu, &got_ge);
+            let d_sw = max_abs_diff(&ref_swiglu, &got_sw);
+            assert!(
+                d_ge <= tol && d_sw <= tol,
+                "fused_gated_act (inter={inter}, {dtype:?}) d_ge={d_ge}, d_sw={d_sw} > {tol}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_qkv_split_qknorm_rope_parity() {
+    use t5gemma2_model::layers::apply_rotary_pos_emb;
+    use t5gemma2_model::metal_fused::fused_qkv_split_qknorm_rope;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let eps = 1e-6;
+    let b = 2;
+    let l = 6;
+    let hq = 4;
+    let hkv = 1;
+    let hd = 256;
+    let total_dim = (hq + 2 * hkv) * hd;
+
+    let qkv_cpu = det_cpu_tensor(701, &[b, l, total_dim], 1.2);
+    let qw_cpu = det_cpu_tensor(702, &[hd], 0.25);
+    let kw_cpu = det_cpu_tensor(703, &[hd], 0.25);
+    let cos2d_cpu = det_cpu_tensor(704, &[l, hd / 2], 1.0);
+    let sin2d_cpu = det_cpu_tensor(705, &[l, hd / 2], 1.0);
+    let cos3d_cpu = det_cpu_tensor(706, &[b, l, hd / 2], 1.0);
+    let sin3d_cpu = det_cpu_tensor(707, &[b, l, hd / 2], 1.0);
+
+    let q_norm = T5Gemma2RmsNorm::new(qw_cpu.clone(), eps);
+    let k_norm = T5Gemma2RmsNorm::new(kw_cpu.clone(), eps);
+
+    for (tag, cos_cpu, sin_cpu) in [
+        ("2d_cos_sin", &cos2d_cpu, &sin2d_cpu),
+        ("3d_cos_sin", &cos3d_cpu, &sin3d_cpu),
+    ] {
+        let q_raw = qkv_cpu
+            .narrow(2, 0, hq * hd)
+            .unwrap()
+            .reshape((b, l, hq, hd))
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap();
+        let k_raw = qkv_cpu
+            .narrow(2, hq * hd, hkv * hd)
+            .unwrap()
+            .reshape((b, l, hkv, hd))
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap();
+        let ref_v = qkv_cpu
+            .narrow(2, (hq + hkv) * hd, hkv * hd)
+            .unwrap()
+            .reshape((b, l, hkv, hd))
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap();
+        let (ref_q, ref_k) = apply_rotary_pos_emb(
+            &q_norm.forward(&q_raw).unwrap(),
+            &k_norm.forward(&k_raw).unwrap(),
+            cos_cpu,
+            sin_cpu,
+        )
+        .unwrap();
+
+        let cos_m = cos_cpu.to_device(&metal).unwrap();
+        let sin_m = sin_cpu.to_device(&metal).unwrap();
+
+        for (dtype, tol) in [(DType::F32, 1e-5f32), (DType::F16, 1e-2f32), (DType::BF16, 5e-2f32)] {
+            let qkv_m = qkv_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let qw_m = qw_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let kw_m = kw_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let (got_q, got_k, got_v) = fused_qkv_split_qknorm_rope(
+                &qkv_m, &qw_m, &kw_m, &cos_m, &sin_m, hq, hkv, hd, eps,
+            )
+            .unwrap();
+            let dq = max_abs_diff(&ref_q, &got_q);
+            let dk = max_abs_diff(&ref_k, &got_k);
+            let dv = max_abs_diff(&ref_v, &got_v);
+            assert!(
+                dq <= tol && dk <= tol && dv <= tol,
+                "fused_qkv_rope ({tag}, {dtype:?}) dq={dq}, dk={dk}, dv={dv} > {tol}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_full_model_fused_vs_cpu_f32_parity() {
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let (cfg, tensors) = make_tiny_tensors(true);
+
+    let vb_cpu = VarBuilder::from_tensors(tensors.clone(), DType::F32, &Device::Cpu);
+    let cpu_model = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg.clone(),
+        LoadOptions {
+            compute_type: ComputeType::Float32,
+            load_vision: false,
+            ..Default::default()
+        },
+        vb_cpu,
+    )
+    .unwrap();
+
+    let metal_tensors: HashMap<String, Tensor> = tensors
+        .into_iter()
+        .map(|(k, v)| (k, v.to_device(&metal).unwrap().to_dtype(DType::BF16).unwrap()))
+        .collect();
+    let vb_metal = VarBuilder::from_tensors(metal_tensors, DType::BF16, &metal);
+    let metal_model = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg,
+        LoadOptions {
+            compute_type: ComputeType::BFloat16,
+            load_vision: false,
+            ..Default::default()
+        },
+        vb_metal,
+    )
+    .unwrap();
+
+    let enc_seq = vec![2u32, 10, 15, 22, 30, 41, 1];
+    let dec_seq = vec![2u32, 5, 8, 12, 19, 27];
+
+    let enc_cpu = Tensor::from_vec(enc_seq.clone(), (1, enc_seq.len()), &Device::Cpu).unwrap();
+    let dec_cpu = Tensor::from_vec(dec_seq.clone(), (1, dec_seq.len()), &Device::Cpu).unwrap();
+    let ref_logits = cpu_model
+        .forward(&enc_cpu, None, None, &dec_cpu, None)
+        .unwrap();
+
+    let enc_m = Tensor::from_vec(enc_seq.clone(), (1, enc_seq.len()), &metal).unwrap();
+    let enc_h_m = metal_model.encode(&enc_m, None, None).unwrap();
+    let mut cache = metal_model.new_cache();
+    for (step, &tok) in dec_seq.iter().enumerate() {
+        let step_in = Tensor::from_vec(vec![tok], (1, 1), &metal).unwrap();
+        let step_logits = metal_model
+            .decode_step(&step_in, &enc_h_m, None, None, Some(&mut cache), true)
+            .unwrap();
+        let ref_step = ref_logits.narrow(1, step, 1).unwrap();
+        let diff = max_abs_diff(&ref_step, &step_logits);
+        assert!(
+            diff <= 0.15,
+            "Metal BF16 fused decode step {step} max_diff={diff} > 0.15"
+        );
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_gemv_vec4_parity() {
+    use t5gemma2_model::metal_fused::fused_gemv_vec4;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for (n, k) in [(640usize, 640usize), (4096, 640), (1152, 6912)] {
+        let x_cpu = det_cpu_tensor(801 + n as u64, &[1, 1, k], 0.5);
+        let w_cpu = det_cpu_tensor(802 + k as u64, &[n, k], 0.05);
+        let b_cpu = det_cpu_tensor(803 + n as u64, &[n], 0.1);
+
+        for (dtype, tol) in [(DType::F32, 1e-4f32), (DType::F16, 5e-3f32), (DType::BF16, 2e-2f32)] {
+            let x_m = x_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let w_m = w_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let b_m = b_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+
+            // Reference matmul on the exact quantized-dtype inputs (isolates kernel accuracy from input rounding).
+            let x_q = x_m.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu).unwrap();
+            let w_q = w_m.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu).unwrap();
+            let b_q = b_m.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu).unwrap();
+            let ref_no_bias = x_q
+                .reshape((1, k))
+                .unwrap()
+                .matmul(&w_q.t().unwrap())
+                .unwrap()
+                .reshape((1, 1, n))
+                .unwrap();
+            let ref_with_bias = ref_no_bias.broadcast_add(&b_q).unwrap();
+
+            let got_nb = fused_gemv_vec4(&x_m, &w_m, None).unwrap();
+            let got_wb = fused_gemv_vec4(&x_m, &w_m, Some(&b_m)).unwrap();
+            assert_eq!(got_nb.dims(), &[1, 1, n]);
+            let d_nb = max_abs_diff(&ref_no_bias, &got_nb);
+            let d_wb = max_abs_diff(&ref_with_bias, &got_wb);
+            assert!(
+                d_nb <= tol && d_wb <= tol,
+                "fused_gemv_vec4 (n={n}, k={k}, {dtype:?}) d_nb={d_nb}, d_wb={d_wb} > {tol}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_argmax_parity() {
+    use t5gemma2_model::metal_fused::fused_argmax_last_dim;
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for (b, v, targets) in [
+        (1usize, 262_144usize, vec![198_765u32]),
+        (2usize, 65_536usize, vec![42u32, 65_535u32]),
+        (2usize, 512usize, vec![0u32, 511u32]),
+    ] {
+        let mut data = vec![-1.0f32; b * v];
+        for (row, &t) in targets.iter().enumerate() {
+            data[row * v + t as usize] = 12.5;
+        }
+        let x_cpu = Tensor::from_vec(data, (b, v), &Device::Cpu).unwrap();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let x_m = x_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+            let got = fused_argmax_last_dim(&x_m)
+                .unwrap()
+                .to_device(&Device::Cpu)
+                .unwrap()
+                .to_vec1::<u32>()
+                .unwrap();
+            assert_eq!(got, targets, "fused_argmax_last_dim (b={b}, v={v}, {dtype:?}) mismatch");
+        }
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn test_metal_fused_qkv_direct_kv_write_parity() {
+    use t5gemma2_model::metal_fused::{
+        fused_qkv_split_qknorm_rope, fused_qkv_split_qknorm_rope_into_kv,
+    };
+
+    let metal = match Device::new_metal(0) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let eps = 1e-6;
+    let b = 2;
+    let l = 3;
+    let hq = 4;
+    let hkv = 1;
+    let hd = 256;
+    let kv_cap = 16;
+    let write_off = 5;
+    let total_dim = (hq + 2 * hkv) * hd;
+
+    let qkv_cpu = det_cpu_tensor(901, &[b, l, total_dim], 1.1);
+    let qw_cpu = det_cpu_tensor(902, &[hd], 0.2);
+    let kw_cpu = det_cpu_tensor(903, &[hd], 0.2);
+    let cos_m = det_cpu_tensor(904, &[l, hd / 2], 1.0).to_device(&metal).unwrap();
+    let sin_m = det_cpu_tensor(905, &[l, hd / 2], 1.0).to_device(&metal).unwrap();
+
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let qkv_m = qkv_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+        let qw_m = qw_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+        let kw_m = kw_cpu.to_device(&metal).unwrap().to_dtype(dtype).unwrap();
+
+        let (ref_q, ref_k, ref_v) = fused_qkv_split_qknorm_rope(
+            &qkv_m, &qw_m, &kw_m, &cos_m, &sin_m, hq, hkv, hd, eps,
+        )
+        .unwrap();
+
+        let k_buf = Tensor::zeros((b, hkv, kv_cap, hd), dtype, &metal).unwrap();
+        let v_buf = Tensor::zeros((b, hkv, kv_cap, hd), dtype, &metal).unwrap();
+        let got_q = fused_qkv_split_qknorm_rope_into_kv(
+            &qkv_m, &qw_m, &kw_m, &cos_m, &sin_m, &k_buf, &v_buf, write_off, hq, hkv, hd, eps,
+        )
+        .unwrap();
+
+        let got_k = k_buf.narrow(2, write_off, l).unwrap();
+        let got_v = v_buf.narrow(2, write_off, l).unwrap();
+        assert_eq!(max_abs_diff(&ref_q, &got_q), 0.0);
+        assert_eq!(max_abs_diff(&ref_k, &got_k), 0.0);
+        assert_eq!(max_abs_diff(&ref_v, &got_v), 0.0);
+    }
+}
+
+#[test]
+fn test_awq_calibration_scales_and_quantized_parity() {
+    use t5gemma2_model::collect_calibration_scales;
+
+    let (cfg, tensors) = make_tiny_tensors(false);
+    let dev = Device::Cpu;
+    let vb_dense = VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev);
+    let dense = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg.clone(),
+        LoadOptions {
+            compute_type: ComputeType::Float32,
+            load_vision: false,
+            ..Default::default()
+        },
+        vb_dense,
+    )
+    .unwrap();
+
+    let cal_samples = vec![
+        (vec![2u32, 10, 15, 22, 1], vec![2u32, 5, 8, 12]),
+        (vec![2u32, 7, 11, 18, 25, 1], vec![2u32, 9, 14, 21]),
+    ];
+    let scales = collect_calibration_scales(&dense, &cal_samples, 0.5).unwrap();
+    // 2 encoder layers * 3 (pre_attn, pre_mlp, mlp_down) + 2 decoder layers * 3 + 1 decoder.final_norm = 13 scale entries.
+    assert_eq!(scales.len(), 13);
+
+    let enc_ids = Tensor::from_vec(vec![2u32, 10, 15, 22, 1], (1, 5), &dev).unwrap();
+    let dec_ids = Tensor::from_vec(vec![2u32, 5, 8, 12], (1, 4), &dev).unwrap();
+    let dense_logits = dense
+        .forward(&enc_ids, None, None, &dec_ids, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    let vb_q8 = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+    let q8_cal = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg,
+        LoadOptions {
+            compute_type: ComputeType::Q8_0,
+            load_vision: false,
+            calibration: Some(scales),
+            ..Default::default()
+        },
+        vb_q8,
+    )
+    .unwrap();
+    let q8_logits = q8_cal
+        .forward(&enc_ids, None, None, &dec_ids, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+
+    for t in 0..4 {
+        for (a, b) in dense_logits[0][t].iter().zip(q8_logits[0][t].iter()) {
+            assert_close(*a, *b, 0.08);
         }
     }
 }

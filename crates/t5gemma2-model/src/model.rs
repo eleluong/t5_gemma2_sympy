@@ -3,12 +3,24 @@ use std::path::Path;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::VarBuilder;
 
+use crate::calibrate::scale_linear_weight_cols;
 use crate::config::{ComputeType, LoadOptions, T5Gemma2Config};
 use crate::decoder::T5Gemma2Decoder;
 use crate::encoder::T5Gemma2Encoder;
 use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
 use crate::kv_cache::EncoderDecoderCache;
 use crate::quant::{LinearLayer, QuantMode};
+
+/// Live GPU VRAM currently allocated by the backend (Metal `current_allocated_size()`).
+/// Returns `None` on CPU or backends without a live allocation query.
+pub fn gpu_allocated_bytes(device: &Device) -> Option<usize> {
+    #[cfg(feature = "metal")]
+    if let Device::Metal(m) = device {
+        return Some(m.metal_device().current_allocated_size());
+    }
+    let _ = device;
+    None
+}
 
 /// Full T5Gemma 2 sequence-to-sequence conditional generation model
 /// (multimodal encoder + merged-attention decoder + optionally tied/quantized LM head).
@@ -20,6 +32,7 @@ pub struct T5Gemma2ForConditionalGeneration {
     lm_head: LinearLayer,
     final_logit_softcapping: Option<f64>,
     quant_mode: QuantMode,
+    lm_head_q8: bool,
     device: Device,
     dtype: DType,
 }
@@ -35,8 +48,29 @@ impl T5Gemma2ForConditionalGeneration {
         vb: VarBuilder,
     ) -> anyhow::Result<Self> {
         let device = vb.device().clone();
+        Self::load_with_options_onto(config, options, vb, &device)
+    }
+
+    pub fn load_with_options_onto(
+        config: T5Gemma2Config,
+        options: LoadOptions,
+        vb: VarBuilder,
+        target_device: &Device,
+    ) -> anyhow::Result<Self> {
+        let device = target_device.clone();
         let dtype = vb.dtype();
         let quant_mode = options.compute_type.quant_mode();
+        // For Q4K / Mixed (GGUF Q4_K_M convention) and explicit `--lm-head-q8`, keep the 262k-vocab
+        // `lm_head` in `Q8_0` rather than `Q4_0` to preserve logit/argmax alignment with BF16.
+        let lm_head_quant = if (options.lm_head_q8 && !quant_mode.is_quantized())
+            || matches!(quant_mode, QuantMode::Q4K | QuantMode::Mixed)
+        {
+            QuantMode::Q8_0
+        } else {
+            quant_mode
+        };
+        let offload_embed_to_cpu = quant_mode.is_quantized() || options.lm_head_q8;
+        let calibration = options.calibration.as_ref();
         let eoi = config.resolved_eoi_token_index();
 
         let model_vb = if vb.contains_tensor("model.encoder.embed_tokens.weight")
@@ -51,7 +85,10 @@ impl T5Gemma2ForConditionalGeneration {
             &config.encoder,
             eoi,
             quant_mode,
+            offload_embed_to_cpu,
             options.load_vision,
+            calibration,
+            &device,
             model_vb.pp("encoder"),
         )?;
         let decoder = T5Gemma2Decoder::load(
@@ -59,10 +96,14 @@ impl T5Gemma2ForConditionalGeneration {
             eoi,
             Some(encoder.embed_tokens()),
             quant_mode,
+            offload_embed_to_cpu,
+            lm_head_quant.is_quantized(),
+            calibration,
+            &device,
             model_vb.pp("decoder"),
         )?;
 
-        let lm_head_weight = if config.tie_word_embeddings
+        let mut lm_head_weight = if config.tie_word_embeddings
             || !vb.contains_tensor("lm_head.out_proj.weight")
         {
             raw_embed_weight
@@ -74,7 +115,12 @@ impl T5Gemma2ForConditionalGeneration {
                 "lm_head.out_proj.weight",
             )?
         };
-        let lm_head = LinearLayer::from_dense_weight(lm_head_weight, None, quant_mode, &device)?;
+        if lm_head_quant.is_quantized() {
+            if let Some(s) = calibration.and_then(|c| c.get("decoder.final_norm")) {
+                lm_head_weight = scale_linear_weight_cols(&lm_head_weight, s)?;
+            }
+        }
+        let lm_head = LinearLayer::from_dense_weight(lm_head_weight, None, lm_head_quant, &device)?;
 
         Ok(Self {
             final_logit_softcapping: config.decoder.final_logit_softcapping,
@@ -83,6 +129,7 @@ impl T5Gemma2ForConditionalGeneration {
             decoder,
             lm_head,
             quant_mode,
+            lm_head_q8: options.lm_head_q8 && !quant_mode.is_quantized(),
             device,
             dtype,
         })
@@ -101,6 +148,8 @@ impl T5Gemma2ForConditionalGeneration {
             LoadOptions {
                 compute_type,
                 load_vision: false,
+                lm_head_q8: false,
+                calibration: None,
             },
         )
     }
@@ -118,9 +167,16 @@ impl T5Gemma2ForConditionalGeneration {
             anyhow::bail!("No .safetensors files found in {}", dir.display());
         }
         let file_refs: Vec<&Path> = weight_files.iter().map(|p| p.as_path()).collect();
+        // Stage mmap'd weights on CPU when vision is disabled so raw weights, QKV/gate_up concats,
+        // AWQ scaling, and quantization inputs never allocate temporary GPU VRAM buffers.
+        let stage_device = if options.load_vision {
+            device
+        } else {
+            &Device::Cpu
+        };
         // SAFETY: weights files remain immutable for the lifetime of the loaded model.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&file_refs, dtype, device)? };
-        Self::load_with_options(config, options, vb)
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&file_refs, dtype, stage_device)? };
+        Self::load_with_options_onto(config, options, vb, device)
     }
 
     pub fn quant_mode(&self) -> QuantMode {
@@ -130,17 +186,17 @@ impl T5Gemma2ForConditionalGeneration {
     /// Approximate resident text-backbone + LM head weight footprint in bytes (CPU + GPU).
     pub fn text_weight_bytes(&self) -> usize {
         let mut total = self.encoder.text_model.weight_bytes() + self.decoder.weight_bytes();
-        // When quantized, lm_head holds its own quantized copy; when dense & tied, it shares embed_tokens.
-        if self.quant_mode.is_quantized() || !self.config.tie_word_embeddings {
+        // When quantized (or lm_head_q8), lm_head holds its own quantized copy; when dense & tied, it shares embed_tokens.
+        if self.quant_mode.is_quantized() || self.lm_head_q8 || !self.config.tie_word_embeddings {
             total += self.lm_head.weight_bytes();
         }
         total
     }
 
-    /// Approximate GPU-resident text-backbone + LM head weight footprint in bytes (excludes CPU Int8Embedding).
+    /// Approximate GPU-resident text-backbone + LM head weight footprint in bytes (excludes CPU embeddings).
     pub fn gpu_text_weight_bytes(&self) -> usize {
         let mut total = self.encoder.text_model.gpu_weight_bytes() + self.decoder.weight_bytes();
-        if self.quant_mode.is_quantized() || !self.config.tie_word_embeddings {
+        if self.quant_mode.is_quantized() || self.lm_head_q8 || !self.config.tie_word_embeddings {
             total += self.lm_head.weight_bytes();
         }
         total

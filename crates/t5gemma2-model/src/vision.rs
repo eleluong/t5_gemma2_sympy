@@ -267,6 +267,7 @@ impl T5Gemma2MultiModalProjector {
         let mm_soft_emb_norm = T5Gemma2RmsNorm::load(
             vc.hidden_size,
             vc.layer_norm_eps,
+            vb.device(),
             vb.pp("mm_soft_emb_norm"),
         )?;
         let patches_per_image = vc.patches_per_side();

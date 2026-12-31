@@ -8,8 +8,9 @@ use anyhow::Context;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use t5gemma2_model::{
-    generate, generate_batch, generate_batch_with_hook_and_stop, generate_with_hook_and_stop,
-    parse_compute_type, select_device, GenerationConfig, LoadOptions, NoopHook, SummaryCollector,
+    collect_calibration_scales, generate, generate_batch, generate_batch_with_hook_and_stop,
+    generate_with_hook_and_stop, gpu_allocated_bytes, parse_compute_type, select_device,
+    ComputeType, GenerationConfig, LoadOptions, NoopHook, SummaryCollector,
     T5Gemma2ForConditionalGeneration,
 };
 use tokenizers::{Tokenizer, TruncationParams};
@@ -48,6 +49,22 @@ struct Args {
     /// Opt-in to loading the SigLIP vision tower (overrides --no-vision).
     #[arg(long, default_value_t = false)]
     with_vision: bool,
+
+    /// Quantize only the 262k-vocab lm_head to Q8_0 while keeping transformer layers in dense BF16/F32.
+    #[arg(long, default_value_t = false)]
+    lm_head_q8: bool,
+
+    /// Run AWQ per-channel activation calibration before quantizing (Q8_0/Q4_0/Q4K or --lm-head-q8).
+    #[arg(long, default_value_t = false)]
+    calibrate: bool,
+
+    /// Number of calibration samples from `--tasks` to collect AWQ activation statistics.
+    #[arg(long, default_value_t = 16)]
+    calib_samples: usize,
+
+    /// AWQ calibration exponent alpha in `s_j = (rms_j / mean_rms)^alpha` (default: 0.5).
+    #[arg(long, default_value_t = 0.5)]
+    calib_alpha: f64,
 
     /// Optional stop sequence string (e.g. "###") for early decode termination.
     #[arg(long)]
@@ -104,6 +121,14 @@ struct Args {
     /// Batch size for inference (1 = sequential, >1 = length-bucketed batched generation).
     #[arg(long, default_value_t = 1)]
     batch_size: usize,
+
+    /// Optional thermal cooldown sleep in milliseconds inserted every `--cooldown-every` tasks (excluded from timing).
+    #[arg(long, default_value_t = 0)]
+    cooldown_ms: u64,
+
+    /// Insert `--cooldown-ms` sleep after every N completed tasks (default: 5).
+    #[arg(long, default_value_t = 5)]
+    cooldown_every: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +180,11 @@ struct BenchSummary {
     vision_loaded: bool,
     text_weight_mb: f64,
     gpu_weight_mb: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_vram_loaded_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_vram_peak_mb: Option<f64>,
+    calibrated: bool,
     load_ms: f64,
     num_tasks: usize,
     batch_size: usize,
@@ -224,6 +254,15 @@ fn main() -> anyhow::Result<()> {
     let device = select_device(&args.device)?;
     let compute_type = parse_compute_type(&args.dtype)?;
 
+    let file = File::open(&args.tasks)
+        .with_context(|| format!("failed to open tasks {}", args.tasks.display()))?;
+    let all_tasks: Vec<TaskRow> = BufReader::new(file)
+        .lines()
+        .filter_map(|l| l.ok())
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(&l))
+        .collect::<Result<_, _>>()?;
+
     let t_load = Instant::now();
     let tokenizer_path = args.model_dir.join("tokenizer.json");
     let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
@@ -234,27 +273,70 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         }))
         .map_err(|e| anyhow::anyhow!("failed to configure tokenizer truncation: {e}"))?;
+
+    let wants_calib = args.calibrate && (compute_type.quant_mode().is_quantized() || args.lm_head_q8);
+    let calibration = if wants_calib {
+        let t_cal = Instant::now();
+        let dense_model = T5Gemma2ForConditionalGeneration::from_dir_with_options(
+            &args.model_dir,
+            &device,
+            LoadOptions {
+                compute_type: ComputeType::Auto,
+                load_vision: false,
+                lm_head_q8: false,
+                calibration: None,
+            },
+        )?;
+        let bos = dense_model.config.resolved_decoder_start_token_id();
+        let n_cal = args.calib_samples.min(all_tasks.len()).max(1);
+        let mut cal_pairs = Vec::with_capacity(n_cal);
+        for task in &all_tasks[..n_cal] {
+            let enc = tokenizer
+                .encode(task.prompt.as_str(), true)
+                .map_err(|e| anyhow::anyhow!("calib encode failed: {e}"))?
+                .get_ids()
+                .to_vec();
+            let mut dec = vec![bos];
+            if !task.sympy_code.trim().is_empty() {
+                let tgt = tokenizer
+                    .encode(task.sympy_code.as_str(), false)
+                    .map_err(|e| anyhow::anyhow!("calib target encode failed: {e}"))?;
+                dec.extend(tgt.get_ids().iter().take(128).copied());
+            } else {
+                dec.extend([10u32, 20, 30]);
+            }
+            cal_pairs.push((enc, dec));
+        }
+        let scales = collect_calibration_scales(&dense_model, &cal_pairs, args.calib_alpha)?;
+        eprintln!(
+            "Collected AWQ calibration scales ({} tensors, alpha={:.2}) from {} samples in {:.1} ms",
+            scales.len(),
+            args.calib_alpha,
+            cal_pairs.len(),
+            t_cal.elapsed().as_secs_f64() * 1000.0
+        );
+        drop(dense_model);
+        Some(scales)
+    } else {
+        None
+    };
+
     let model = T5Gemma2ForConditionalGeneration::from_dir_with_options(
         &args.model_dir,
         &device,
         LoadOptions {
             compute_type,
             load_vision: args.with_vision,
+            lm_head_q8: args.lm_head_q8,
+            calibration,
         },
     )
     .with_context(|| format!("failed to load model from {}", args.model_dir.display()))?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let text_weight_mb = (model.text_weight_bytes() as f64) / (1024.0 * 1024.0);
     let gpu_weight_mb = (model.gpu_text_weight_bytes() as f64) / (1024.0 * 1024.0);
-
-    let file = File::open(&args.tasks)
-        .with_context(|| format!("failed to open tasks {}", args.tasks.display()))?;
-    let all_tasks: Vec<TaskRow> = BufReader::new(file)
-        .lines()
-        .filter_map(|l| l.ok())
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(&l))
-        .collect::<Result<_, _>>()?;
+    let gpu_vram_loaded_mb = gpu_allocated_bytes(&device).map(|b| (b as f64) / (1024.0 * 1024.0));
+    let mut peak_vram_bytes = gpu_allocated_bytes(&device).unwrap_or(0);
 
     let num_samples = args.num_samples.max(1);
     let gen_cfg = GenerationConfig {
@@ -294,14 +376,17 @@ fn main() -> anyhow::Result<()> {
     let batch_size = args.batch_size.max(1);
 
     println!(
-        "Loaded T5Gemma2 from {} on {:?} (act={:?}, quant={:?}, vision={}, total_text={:.1} MB, gpu_vram={:.1} MB) in {:.1} ms | demos={} | eval_tasks={} (resumed_skip={}) | batch_size={} | num_samples={} (greedy0={})",
+        "Loaded T5Gemma2 from {} on {:?} (act={:?}, quant={:?}, lm_head_q8={}, cal={}, vision={}, total_text={:.1} MB, gpu_weights={:.1} MB, gpu_alloc={:.1} MB) in {:.1} ms | demos={} | eval_tasks={} (resumed_skip={}) | batch_size={} | num_samples={} (greedy0={})",
         args.model_dir.display(),
         device,
         model.dtype(),
         model.quant_mode(),
+        args.lm_head_q8,
+        wants_calib,
         model.encoder.has_vision(),
         text_weight_mb,
         gpu_weight_mb,
+        gpu_vram_loaded_mb.unwrap_or(0.0),
         load_ms,
         demos.len(),
         eval_tasks.len(),
@@ -556,6 +641,16 @@ fn main() -> anyhow::Result<()> {
             };
             writeln!(preds_file, "{}", serde_json::to_string(&row)?)?;
             rows.push(row);
+            if let Some(cur) = gpu_allocated_bytes(&device) {
+                peak_vram_bytes = peak_vram_bytes.max(cur);
+            }
+            if args.cooldown_ms > 0
+                && args.cooldown_every > 0
+                && (idx + 1) % args.cooldown_every == 0
+                && idx + 1 < encoded_tasks.len()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(args.cooldown_ms));
+            }
         }
     } else {
         // Sort by input length ascending to minimize encoder padding waste within each batch.
@@ -654,6 +749,9 @@ fn main() -> anyhow::Result<()> {
         vision_loaded: model.encoder.has_vision(),
         text_weight_mb,
         gpu_weight_mb,
+        gpu_vram_loaded_mb,
+        gpu_vram_peak_mb: gpu_vram_loaded_mb.map(|_| (peak_vram_bytes as f64) / (1024.0 * 1024.0)),
+        calibrated: wants_calib,
         load_ms,
         num_tasks: rows.len(),
         batch_size,

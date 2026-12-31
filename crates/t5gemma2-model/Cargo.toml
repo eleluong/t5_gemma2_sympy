@@ -9,7 +9,7 @@ description = "Optimized Rust/Candle implementation of Google T5Gemma 2 (multimo
 default = []
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 flash-attn = ["cuda", "dep:candle-flash-attn"]
-metal = ["candle-core/metal", "candle-nn/metal"]
+metal = ["candle-core/metal", "candle-nn/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
 mkl = ["candle-core/mkl", "candle-nn/mkl"]
 
@@ -17,8 +17,10 @@ mkl = ["candle-core/mkl", "candle-nn/mkl"]
 anyhow.workspace = true
 candle-core.workspace = true
 candle-flash-attn = { workspace = true, optional = true }
+candle-metal-kernels = { version = "0.9", optional = true }
 candle-nn.workspace = true
 half.workspace = true
+objc2-metal = { version = "0.3", optional = true }
 rand.workspace = true
 safetensors.workspace = true
 serde.workspace = true

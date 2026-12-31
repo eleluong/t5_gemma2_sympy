@@ -495,6 +495,9 @@ pub enum ComputeType {
     Q4_0,
     /// 4-bit K-quantization (falls back to Q4_0 where `in_dim % 256 != 0`).
     Q4K,
+    /// Adaptive mixed precision: Q8_0 for sensitive layers (lm_head, boundary/full-attention layers,
+    /// attention QKV/O, and outlier-heavy down_proj) + Q4K for interior sliding-attention MLPs.
+    Mixed,
 }
 
 impl ComputeType {
@@ -507,6 +510,7 @@ impl ComputeType {
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
             Self::Q4K => "q4k",
+            Self::Mixed => "mixed",
         }
     }
 
@@ -515,6 +519,7 @@ impl ComputeType {
             Self::Q8_0 => QuantMode::Q8_0,
             Self::Q4_0 => QuantMode::Q4_0,
             Self::Q4K => QuantMode::Q4K,
+            Self::Mixed => QuantMode::Mixed,
             _ => QuantMode::None,
         }
     }
@@ -537,23 +542,31 @@ impl ComputeType {
                 }
             }
             // Gemma 3 / T5Gemma 2 activations overflow FP16 (max 65504); use BF16 on GPU (CUDA & Metal)
-            // and F32 on CPU.
-            Self::Auto | Self::Q8_0 | Self::Q4_0 | Self::Q4K => {
+            // and F32 on CPU for dense Auto mode.
+            Self::Auto => {
                 if device.is_cuda() || device.is_metal() {
                     DType::BF16
                 } else {
                     DType::F32
                 }
             }
+            // Candle's quantized QMatMul natively operates on F32 activations; using F32 avoids
+            // 140-210 redundant BF16<->F32 cast kernels per decode token.
+            Self::Q8_0 | Self::Q4_0 | Self::Q4K | Self::Mixed => DType::F32,
         }
     }
 }
 
 /// Model loading options (precision/quantization and optional vision tower).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LoadOptions {
     pub compute_type: ComputeType,
     pub load_vision: bool,
+    /// Optionally quantize only the 262k-vocab `lm_head` to `Q8_0` even in dense `BF16`/`F32` mode
+    /// (cuts `lm_head` DRAM traffic by ~2x during decode with minimal quality impact).
+    pub lm_head_q8: bool,
+    /// Optional AWQ per-channel calibration scales folded into RMSNorm + quantized linear weights.
+    pub calibration: Option<crate::calibrate::CalibrationScales>,
 }
 
 impl Default for LoadOptions {
@@ -561,6 +574,8 @@ impl Default for LoadOptions {
         Self {
             compute_type: ComputeType::Auto,
             load_vision: false,
+            lm_head_q8: false,
+            calibration: None,
         }
     }
 }
@@ -574,8 +589,9 @@ pub fn parse_compute_type(spec: &str) -> anyhow::Result<ComputeType> {
         "q8_0" | "q8" | "int8" => Ok(ComputeType::Q8_0),
         "q4_0" => Ok(ComputeType::Q4_0),
         "q4k" | "q4_k" | "q4" | "int4" => Ok(ComputeType::Q4K),
+        "mixed" | "q4_q8" | "q4k_q8" | "adaptive" => Ok(ComputeType::Mixed),
         other => anyhow::bail!(
-            "Unsupported compute_type '{other}'; expected auto|fp32|fp16|bf16|q8_0|q4_0|q4k"
+            "Unsupported compute_type '{other}'; expected auto|fp32|fp16|bf16|q8_0|q4_0|q4k|mixed"
         ),
     }
 }
