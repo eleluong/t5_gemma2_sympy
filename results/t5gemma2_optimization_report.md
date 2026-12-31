@@ -2,11 +2,13 @@
 
 *Date: 2026-12-31 · Scope: `crates/t5gemma2-model` (`metal_fused`, `cuda_fused`, `layers`, `encoder`, `decoder`, `kv_cache`, `quant`, `calibrate`, `model`, `generate`), `crates/t5gemma2-bench`*
 
-This report documents every optimization implemented in the Rust/Candle T5Gemma 2 inference engine—spanning custom Metal & CUDA fused kernels, zero-copy KV caching, decode stall removal, CPU-staged VRAM reduction, AWQ activation-aware calibration, and adaptive mixed-precision quantization—along with verified unit tests, live Metal GPU VRAM measurements, and 50-sample thermally controlled SymPy evaluations on **T5Gemma2-270M (18L+18L)** and **T5Gemma2-1B (26L+26L)**.
+This report documents every optimization implemented in the Rust/Candle T5Gemma 2 inference engine—spanning custom Metal & CUDA fused kernels, zero-copy KV caching, decode stall removal, CPU-staged VRAM reduction, quantization-aware AWQ calibration, and adaptive mixed-precision quantization—along with verified unit tests, live GPU VRAM measurements, thermally controlled 50-sample Metal evaluations on **T5Gemma2-270M (18L+18L)**, and full **592-sample CUDA (`bs=64`) optimization sweeps** on **T5Gemma2-1B (26L+26L)** (`1b_dpo_v5_sum` & `1b_dpo_v5_norm`).
 
 ---
 
-## 1. Executive Summary (End-to-End Gains on Apple Silicon Metal)
+## 1. Executive Summary (End-to-End Gains: 270M & 1B)
+
+### 1a. Single-Stream Decode on Apple Silicon Metal (`bs=1`)
 
 | Model | Mode | Decode Throughput | Mean TTFT | GPU Weights | Live Metal VRAM | SymPy Pass@1 (`n=50`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -22,6 +24,19 @@ This report documents every optimization implemented in the Rust/Candle T5Gemma 
 | **1B** | **Fused `Mixed` (`Q4K`+`Q8_0`)** | **77.1 tok/s (2.07×)** | — | **1,280.0 MB (2.5×↓)** | **1,955.0 MB** | — |
 
 *\*`476.5 MB` measured on pure `Q4K` (`200.7 MB` GPU weights); `Q4_K_M` (`Q8_0` `lm_head`) adds `+80 MB` GPU weights.*
+
+### 1b. Batched Serving on CUDA (`bs=64`, Full `benchmark_v3.jsonl`, `n=592`)
+
+| Model | Mode | Agg. Decode | Mean TTFT | GPU Weights | SymPy Pass@1 (`n=592`) | Mechanical Pass (`n=490`) | Pass@1 Agree vs `BF16` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1B (`sum`)** | `BF16` Unfused | 577.3 tok/s | 776 ms | 3,237.8 MB | 279/592 (47.1%) | 56.9% | 97.1% |
+| **1B (`sum`)** | **Fused `BF16`** | **867.9 tok/s (1.50×)** | **388 ms (2.00×)** | 3,237.8 MB | **282/592 (47.6%)** | **57.6%** | 100.0% |
+| **1B (`sum`)** | **Fused `BF16` + `--lm-head-q8`** | **844.3 tok/s (1.46×)** | **404 ms (1.92×)** | 2,967.8 MB | 279/592 (47.1%) | 56.9% | 96.8% |
+| **1B (`sum`)** | **Fused `Q8_0` + AWQ (`--calibrate`)** | 616.9 tok/s | 834 ms | **1,735.6 MB (1.87×↓)** | **281/592 (47.5%)** | **57.3%** | **95.8%** |
+| **1B (`sum`)** | **Fused `Mixed` (`Q4K`+`Q8_0`)** | 647.8 tok/s | 874 ms | **1,280.0 MB (2.53×↓)** | 274/592 (46.3%) | 55.9% | 92.6% |
+| **1B (`sum`)** | **Fused `Q4K` (`Q4_K_M`) + AWQ** | 657.0 tok/s | 888 ms | **1,062.8 MB (3.05×↓)** | 265/592 (44.8%) | 54.1% | 89.4% |
+
+*(102 of the 592 tasks are prose `sympy_explain`/`sympy_to_math_solution` tasks evaluated without an LLM judge, so the mechanical ceiling is `490/592 = 82.8%`; SFT baseline = `275/592`, DPO v4 = `254/592`.)*
 
 ---
 
@@ -56,18 +71,18 @@ Both Metal (MSL 3.1+ with `bfloat`/`bfloat4`, `half`/`half4`, `float`/`float4`) 
 | # | Technique | Implementation | Impact |
 | :-: | :--- | :--- | :--- |
 | 13 | **CPU-Staged Safetensors Loading** | [model.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/model.rs) (`load_with_options_onto`) | Stages mmap'd safetensors on CPU (when `!load_vision`) so raw `q/k/v`/`gate/up` weights, concatenations, AWQ scaling, and quantization inputs never allocate temporary Metal GPU buffers. Cut live Metal VRAM from **4,300 MB → 785 MB (5.5×↓)** on 270M `Q8_0` and **4,133 MB → 476 MB (8.7×↓)** on `Q4K`, and sped up model loading **~3.8×** (`3.9s → 1.0s`). |
-| 14 | **Live Metal GPU VRAM Telemetry** | [model.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/model.rs) (`gpu_allocated_bytes`) | Queries `metal_device().current_allocated_size()` to report `gpu_vram_loaded_mb` and `gpu_vram_peak_mb` in `t5gemma2-bench`. |
+| 14 | **Live Metal & CUDA GPU VRAM Telemetry** | [model.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/model.rs) (`gpu_allocated_bytes`) | Queries `metal_device().current_allocated_size()` on Metal and `cuMemGetInfo` (`total - free`) on CUDA to report `gpu_vram_loaded_mb` and `gpu_vram_peak_mb` in `t5gemma2-bench`. |
 | 15 | **Exact CPU `BF16` Embeddings (`CpuBf16Embedding`)** | [quant.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/quant.rs) | Replaces lossy per-row `Int8Embedding` in quantized and `--lm-head-q8` modes: **0 MB GPU VRAM** for the 262k embedding table and **zero embedding quantization error**. |
 | 16 | **Hybrid `--lm-head-q8` Mode** | [config.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/config.rs), [model.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/model.rs) | Keeps all transformer layers in dense `BF16` while quantizing only the 262k-vocab `lm_head` (65% of 270M decode DRAM traffic) to `Q8_0`. Boosts 270M `BF16` from `125` → **`154–157 tok/s`** with **96% Pass@1 agreement**. |
 | 17 | **`Q4_K_M`-Style `Q8_0` `lm_head` for `Q4K`** | [model.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/model.rs) | Prevents `Q4K` from falling back to symmetric 4-bit `Q4_0` on the 262k `lm_head` (when `hidden_size % 256 != 0`), raising 270M `Q4K` `exec_ok` from `50%` → **`64%`** (+14 pp) and `syntax_ok` from `70%` → **`78%`**. |
-| 18 | **Full AWQ Per-Channel Calibration (`--calibrate`)** | [calibrate.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/calibrate.rs) | Collects per-channel post-norm and post-GeGLU RMS across **all 109 projections** (270M) on 16 calibration prompts (~3s), folding `s_j = clamp((rms_j / mean_rms)^alpha, 0.25, 4.0)` into: (a) `pre_self_attn_layernorm` + `qkv_proj`, (b) `pre_feedforward_layernorm` + `gate_up_proj`, (c) `up_proj` rows (`1/s`) + `down_proj` cols (`s`) across GeGLU, and (d) `decoder.norm` + `lm_head`. **Zero runtime overhead**, **zero extra VRAM**. |
+| 18 | **Quantization-Aware AWQ Calibration (`--calibrate`)** | [calibrate.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/calibrate.rs) | Collects per-channel post-norm and post-GeGLU RMS across **all 109 (270M) / 157 (1B) projections** on 16 calibration prompts (~3s). `get_for_quant` routes full AWQ (`s_j = clamp((rms_j/mean)^alpha, 0.25, 4.0)`) to `Q8_0` projections and 4-bit-safe dampened AWQ (`alpha_q4 = min(0.25*alpha, 0.15)`, `clamp(0.75, 1.5)`, skipping sparse GeGLU `mlp_down`) to `Q4K`/`Q4_0` projections. **Zero runtime overhead**, **zero extra VRAM**. |
 | 19 | **Adaptive Mixed Precision (`--dtype mixed`)** | [encoder.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/encoder.rs), [decoder.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/decoder.rs), [calibrate.rs](file:///Users/tinhluong/work_dir/research_prjs/t5_serving/crates/t5gemma2-model/src/calibrate.rs) | Assigns **`Q8_0`** to `lm_head`, boundary layers (`0`, `N-1`), all `FullAttention` layers, all attention `qkv`/`kv`/`o` projections, and (when calibrated) the top-35% highest-outlier `mlp.down_proj` layers (`max_abs / rms`); assigns **`Q4K`** to interior `SlidingAttention` MLP `gate_up_proj` and remaining `down_proj`. |
 
 ---
 
-## 3. Thermally Controlled 50-Sample Evaluation (`data/benchmark_v3.jsonl`)
+## 3. Evaluation Results: T5Gemma2-270M (Metal `bs=1`, `n=50`)
 
-Evaluated on `checkpoints/t5_gemma2_270m_270m_sympy` (`--limit 50 --few-shot 0 --max-new-tokens 192 --cooldown-ms 2000 --cooldown-every 5`, graded with `scripts/sympy_verifier.py`):
+Evaluated on `checkpoints/t5_gemma2_270m_270m_sympy` (`data/benchmark_v3.jsonl`, `--limit 50 --few-shot 0 --max-new-tokens 192 --cooldown-ms 2000 --cooldown-every 5`, graded with `scripts/sympy_verifier.py`):
 
 ### 3a. Shader Fusion A/B (`BF16 Unfused` vs `BF16 Fused` vs Hybrid & `Q8_0`)
 | Mode | Syntax OK | Exec OK | **SymPy Pass@1** | Pass@1 Agree vs Unfused | Mean TTFT | Aggregate Decode | P50 Latency | Speedup (TTFT / Dec / P50) |
@@ -89,7 +104,49 @@ Evaluated on `checkpoints/t5_gemma2_270m_270m_sympy` (`--limit 50 --few-shot 0 -
 
 ---
 
-## 4. Modified & Added Files
+## 4. Full-Benchmark Evaluation: T5Gemma2-1B (CUDA `bs=64`, `n=592`)
+
+Evaluated across all 592 tasks in `data/benchmark_v3.jsonl` (`490` mechanical SymPy tasks + `102` unjudged prose tasks; SFT baseline = `275/592`, DPO v4 = `254/592`) for both **DPO v5** checkpoints:
+- **Variant S (`sum`, `686487cd` — Winner)**: sum-logp DPO (`LENGTH_NORMALIZE=False`, `beta=0.1`).
+- **Variant M (`norm`, `4307c957`)**: token-mean logp DPO (`LENGTH_NORMALIZE=True`, matched `beta`).
+
+### 4a. `1b_dpo_v5_sum` (`686487cd` — Winning Checkpoint)
+| Config | Pass@1 (`n=592`) | Mech (`n=490`) | Agree vs Ref | Pfx40 | Syntax | Exec | GPU Weights | Mean TTFT | Agg. Decode | vs Ref |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bf16_unfused` | 279/592 (47.1%) | 56.9% | 97.1% | 97.8% | 99.4% | 84.1% | 3,237.8 MB | 776 ms | 577.3 tok/s | 0.67× |
+| **`bf16_fused`** | **282/592 (47.6%)** | **57.6%** | **100.0%** | **100.0%** | 99.4% | 84.5% | 3,237.8 MB | **388 ms** | **867.9 tok/s** | **1.00×** |
+| `bf16_lmq8` | 279/592 (47.1%) | 56.9% | 96.8% | 98.1% | 99.4% | **86.3%** | 2,967.8 MB | 404 ms | 844.3 tok/s | 0.97× |
+| `bf16_lmq8_cal` | 278/592 (47.0%) | 56.7% | 97.3% | **99.3%** | 98.8% | 85.3% | 2,967.8 MB | 400 ms | 831.7 tok/s | 0.96× |
+| `q8_0` | 277/592 (46.8%) | 56.5% | 95.4% | 97.0% | 99.6% | 84.7% | 1,735.6 MB | 836 ms | 630.8 tok/s | 0.73× |
+| **`q8_0_cal`** | **281/592 (47.5%)** | **57.3%** | 95.8% | 97.8% | 99.0% | 85.1% | **1,735.6 MB** | 834 ms | 616.9 tok/s | 0.71× |
+| `mixed` | 274/592 (46.3%) | 55.9% | 92.6% | 91.6% | **99.8%** | 82.0% | **1,280.0 MB** | 874 ms | 647.8 tok/s | 0.75× |
+| `mixed_cal`\* | 268/592 (45.3%) | 54.7% | 92.2% | 92.9% | 99.4% | 81.0% | 1,329.3 MB | 864 ms | 643.1 tok/s | 0.74× |
+| `q4k_cal`\* | 265/592 (44.8%) | 54.1% | 89.4% | 91.0% | 99.4% | 81.8% | **1,062.8 MB** | 888 ms | 657.0 tok/s | 0.76× |
+
+### 4b. `1b_dpo_v5_norm` (`4307c957`)
+| Config | Pass@1 (`n=592`) | Mech (`n=490`) | Agree vs Ref | Pfx40 | Syntax | Exec | GPU Weights | Mean TTFT | Agg. Decode | vs Ref |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bf16_unfused` | 275/592 (46.5%) | 56.1% | 97.0% | 97.5% | 99.4% | 83.9% | 3,237.8 MB | 765 ms | 576.2 tok/s | 0.70× |
+| `bf16_fused` | 273/592 (46.1%) | 55.7% | 100.0% | 100.0% | 99.0% | 83.5% | 3,237.8 MB | **386 ms** | 818.5 tok/s | 1.00× |
+| `bf16_lmq8` | **279/592 (47.1%)** | **56.9%** | 97.0% | 98.0% | 99.2% | **84.5%** | 2,967.8 MB | 403 ms | 816.0 tok/s | 1.00× |
+| `bf16_lmq8_cal` | 272/592 (45.9%) | 55.5% | **98.1%** | **98.8%** | 99.2% | 83.9% | 2,967.8 MB | 401 ms | **839.7 tok/s** | **1.03×** |
+| `q8_0` | 278/592 (47.0%) | 56.7% | 96.1% | 96.6% | 99.4% | 83.9% | 1,735.6 MB | 837 ms | 624.4 tok/s | 0.76× |
+| **`q8_0_cal`** | **279/592 (47.1%)** | **56.9%** | 96.3% | 97.1% | 99.4% | 84.1% | **1,735.6 MB** | 834 ms | 625.8 tok/s | 0.76× |
+| `mixed` | 275/592 (46.5%) | 56.1% | 90.9% | 92.2% | 99.6% | 81.8% | **1,280.0 MB** | 873 ms | 655.7 tok/s | 0.80× |
+| `mixed_cal`\* | 268/592 (45.3%) | 54.7% | 91.7% | 92.2% | 99.0% | 81.2% | 1,329.3 MB | 865 ms | 637.4 tok/s | 0.78× |
+| `q4k_cal`\* | 262/592 (44.3%) | 53.5% | 88.7% | 90.9% | **99.8%** | 79.0% | **1,062.8 MB** | 888 ms | 670.2 tok/s | 0.82× |
+
+*\*Measured prior to commit `6571f2c` (quantization-aware `Q4K` AWQ dampening in `calibrate.rs` and `cuMemGetInfo` VRAM reporting in `model.rs`).*
+
+### 4c. Key Takeaways Across Both Models & Backends
+1. **DPO v5 A/B Winner**: **`sum` (`686487cd`) beats `norm` (`4307c957`)** with a 9-config mean of `275.9` vs `273.4/592`, winning `bf16_fused` by **+9 problems (`+1.5 pp`, 282 vs 273)**, beating the SFT baseline (`275/592`) on every `BF16`/`Q8_0` config, and achieving higher SymPy execution validity across nearly every precision.
+2. **CUDA Kernel Fusion (`bs=64`)**: `bf16_fused` delivers **2.00× lower TTFT** (`776 → 388 ms`) and **1.42×–1.50× higher aggregate decode** (`577 → 868 tok/s`) with `97.1%` Pass@1 agreement vs unfused.
+3. **Why CUDA `bs=64` Quantized Trails `bf16_fused`**: In `candle-core` (`quantized/cuda.rs`), `QMatMul::fwd` only runs its fused on-the-fly dequant kernel when `b * m <= 8`. For `bs=64`, it falls back to full `F32` weight dequantization + FP32 cuBLAS SGEMM instead of BF16 Tensor Cores. Use **`bf16_fused`** for high-batch CUDA serving (`bs > 8`), and **`q8_0_cal`** (`281/592`, 1.74 GB, virtually lossless) or **`mixed`** (`1.28 GB`, `2.07×` faster on Metal `bs=1`) for low-batch or VRAM-constrained deployments.
+4. **AWQ `Q4K` Regression Identified & Fixed (`6571f2c`)**: Aggressive `alpha=0.5, clamp(0.25..4.0)` AWQ scaling improved `q8_0_cal` (`277→281`) but degraded `mixed_cal` (`274→268`) because 4-bit `Q4K` sub-blocks only have 16 levels. `CalibrationScales::get_for_quant` now routes full AWQ to `Q8_0` layers and 4-bit-safe dampened AWQ (`alpha_q4 ≤ 0.15`, `clamp(0.75..1.5)`, skipping sparse GeGLU `mlp_down`) to `Q4K`/`Q4_0` layers.
+
+---
+
+## 5. Modified & Added Files
 
 - **New files**:
   - `crates/t5gemma2-model/src/metal_fused.rs` — 7 custom Metal compute shaders (`BF16`/`F16`/`F32`) + pipeline cache + kill switch.
@@ -110,7 +167,7 @@ Evaluated on `checkpoints/t5_gemma2_270m_270m_sympy` (`--limit 50 --few-shot 0 -
 
 ---
 
-## 5. Verification, CLI Flags & Kill Switches
+## 6. Verification, CLI Flags & Kill Switches
 
 - **Run all 25 unit & Metal GPU kernel parity tests**:
   ```bash
