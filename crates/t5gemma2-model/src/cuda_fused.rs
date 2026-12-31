@@ -149,13 +149,13 @@ extern "C" __global__ void geglu_tanh_##SUFFIX( \
     T* __restrict__ out, \
     uint32_t inter \
 ) { \
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x; \
+    uint32_t col = blockIdx.y * blockDim.x + threadIdx.x; \
     if (col >= inter) return; \
-    uint32_t row = blockIdx.y; \
-    uint32_t in_base = row * (2u * inter); \
+    size_t row = (size_t)blockIdx.x; \
+    size_t in_base = row * (size_t)(2u * inter); \
     float g = LOAD(gate_up, in_base + col); \
     float u = LOAD(gate_up, in_base + inter + col); \
-    STORE(out, row * inter + col, gelu_tanh_f32(g) * u); \
+    STORE(out, row * (size_t)inter + col, gelu_tanh_f32(g) * u); \
 } \
 \
 extern "C" __global__ void swiglu_##SUFFIX( \
@@ -163,13 +163,13 @@ extern "C" __global__ void swiglu_##SUFFIX( \
     T* __restrict__ out, \
     uint32_t inter \
 ) { \
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x; \
+    uint32_t col = blockIdx.y * blockDim.x + threadIdx.x; \
     if (col >= inter) return; \
-    uint32_t row = blockIdx.y; \
-    uint32_t in_base = row * (2u * inter); \
+    size_t row = (size_t)blockIdx.x; \
+    size_t in_base = row * (size_t)(2u * inter); \
     float g = LOAD(gate_up, in_base + col); \
     float u = LOAD(gate_up, in_base + inter + col); \
-    STORE(out, row * inter + col, silu_f32(g) * u); \
+    STORE(out, row * (size_t)inter + col, silu_f32(g) * u); \
 } \
 \
 extern "C" __global__ void qkv_split_qknorm_rope_##SUFFIX( \
@@ -597,9 +597,11 @@ fn fused_gated_act(gate_up: &Tensor, base_name: &str) -> Result<Tensor> {
     let ptx = compiled_ptx()?;
     let func = dev.get_or_load_custom_func(&format!("{base_name}_{suffix}"), MODULE_NAME, ptx)?;
     let block_x = 256u32.min((inter as u32).max(32));
-    let grid_x = ((inter as u32) + block_x - 1) / block_x;
+    let grid_y = ((inter as u32) + block_x - 1) / block_x;
     let cfg = LaunchConfig {
-        grid_dim: (grid_x, num_rows as u32, 1),
+        // Put num_rows on gridDim.x (limit 2^31-1) instead of gridDim.y (limit 65,535)
+        // so large batches (e.g. bs=128/256 x L=512 -> 65,536..131,072 rows) never hit CUDA_ERROR_INVALID_VALUE.
+        grid_dim: (num_rows as u32, grid_y, 1),
         block_dim: (block_x, 1, 1),
         shared_mem_bytes: 0,
     };

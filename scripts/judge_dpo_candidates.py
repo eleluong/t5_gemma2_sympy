@@ -135,6 +135,7 @@ async def _call_json_llm(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    extra_body={"enable_thinking": False},
                 )
             content = resp.choices[0].message.content or ""
             return _extract_json(content)

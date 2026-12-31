@@ -201,6 +201,9 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="google/t5gemma-2-270m-270m")
     parser.add_argument("--train-file", type=Path, required=True)
     parser.add_argument("--val-file", type=Path, default=None)
+    parser.add_argument("--stage2-file", type=Path, default=None, help="Optional Stage-2 hard-focus annealing JSONL (runs after Stage 1)")
+    parser.add_argument("--stage2-epochs", type=int, default=1)
+    parser.add_argument("--stage2-lr", type=float, default=3e-5)
     parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/t5gemma2-sympy-en-vi-merged"))
     parser.add_argument("--adapter-dir", type=Path, default=None, help="Optional dir to save raw LoRA adapter")
     parser.add_argument("--mode", choices=["lora", "full"], default="lora")
@@ -356,6 +359,49 @@ def main() -> None:
             val_loss = evaluate_loss(model, val_loader, device)
             print(f"[Val] epoch={epoch} val_loss={val_loss:.4f}")
             history.append({"epoch": epoch, "step": opt_step, "val_loss": val_loss})
+
+    # Optional Stage 2: Hard-focus annealing on the same LoRA adapter at lower LR
+    if args.stage2_file is not None and args.stage2_file.exists() and not stop_training:
+        s2_rows = load_jsonl(args.stage2_file)
+        s2_ds = SymPySeq2SeqDataset(s2_rows, tokenizer, args.max_input_len, args.max_target_len)
+        s2_loader = DataLoader(s2_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate, pin_memory=pin)
+        s2_steps = max(1, math.ceil(len(s2_loader) / args.grad_accum)) * args.stage2_epochs
+        s2_warmup = max(0, int(s2_steps * args.warmup_ratio))
+        s2_opt_kwargs: dict[str, Any] = {"lr": args.stage2_lr, "weight_decay": args.weight_decay}
+        if device.type == "cuda":
+            s2_opt_kwargs["fused"] = True
+        s2_opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], **s2_opt_kwargs)
+        s2_sched = get_cosine_schedule_with_warmup(s2_opt, num_warmup_steps=s2_warmup, num_training_steps=s2_steps)
+        print(f"\n=== Stage 2 Hard-Focus Annealing ({len(s2_rows)} rows, epochs={args.stage2_epochs}, lr={args.stage2_lr}) ===")
+        s2_step = 0
+        s2_loss_acc = 0.0
+        s2_micro = 0
+        model.train()
+        for s2_ep in range(1, args.stage2_epochs + 1):
+            s2_opt.zero_grad(set_to_none=True)
+            for step_idx, batch in enumerate(s2_loader, start=1):
+                batch = {k: v.to(device) for k, v in batch.items()}
+                out = model(**batch)
+                (out.loss / args.grad_accum).backward()
+                s2_loss_acc += float(out.loss.item())
+                s2_micro += 1
+                if (step_idx % args.grad_accum == 0) or (step_idx == len(s2_loader)):
+                    torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+                    s2_opt.step()
+                    s2_sched.step()
+                    s2_opt.zero_grad(set_to_none=True)
+                    s2_step += 1
+                    opt_step += 1
+                    if s2_step % args.log_every == 0 or s2_step == 1 or s2_step == s2_steps:
+                        avg_l = s2_loss_acc / max(1, s2_micro)
+                        print(f"[Stage2] epoch={s2_ep}/{args.stage2_epochs} step={s2_step}/{s2_steps} loss={avg_l:.4f} lr={s2_sched.get_last_lr()[0]:.2e}")
+                        history.append({"stage": 2, "epoch": s2_ep, "step": opt_step, "train_loss": avg_l})
+                        s2_loss_acc = 0.0
+                        s2_micro = 0
+            if val_loader is not None:
+                val_loss = evaluate_loss(model, val_loader, device)
+                print(f"[Stage2 Val] epoch={s2_ep} val_loss={val_loss:.4f}")
+                history.append({"stage": 2, "epoch": s2_ep, "step": opt_step, "val_loss": val_loss})
 
     if is_lora and args.adapter_dir is not None:
         args.adapter_dir.mkdir(parents=True, exist_ok=True)
