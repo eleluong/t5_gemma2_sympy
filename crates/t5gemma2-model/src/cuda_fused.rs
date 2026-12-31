@@ -15,7 +15,7 @@
 use std::sync::OnceLock;
 
 use candle_core::cuda_backend::cudarc::driver::{
-    CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg, ValidAsZeroBits,
+    CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg,
 };
 use candle_core::cuda_backend::cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use candle_core::cuda_backend::{CudaDevice, CudaStorage, CudaStorageSlice};
@@ -755,7 +755,6 @@ pub fn fused_qkv_split_qknorm_rope(
         shared_mem_bytes: 0,
     };
 
-    let _ = ValidAsZeroBits::valid_as_zero_bits;
     match (&qkv_c.slice, &qw_c.slice, &kw_c.slice) {
         (CudaStorageSlice::BF16(a), CudaStorageSlice::BF16(b_w), CudaStorageSlice::BF16(c_w)) => {
             launch_qkv_rope_typed!(
