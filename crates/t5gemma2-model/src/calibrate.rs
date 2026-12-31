@@ -19,13 +19,18 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use crate::hooks::{ModelHook, OpKind};
 use crate::model::T5Gemma2ForConditionalGeneration;
+use crate::quant::QuantMode;
 
 /// Per-channel AWQ diagonal scale vectors (`s[0..hidden_size]` in F32) and per-tensor outlier
 /// scores (`max_abs / mean_rms`) keyed by layer name, used both for AWQ weight scaling and for
 /// sensitivity-guided mixed-precision layer promotion (`ComputeType::Mixed`).
 #[derive(Debug, Clone, Default)]
 pub struct CalibrationScales {
+    /// Full AWQ scales (`clamp((rms/mean)^alpha, 0.25, 4.0)`) for 8-bit (`Q8_0`) projections.
     pub scales: Arc<HashMap<String, Vec<f32>>>,
+    /// Dampened 4-bit-safe AWQ scales (`clamp((rms/mean)^alpha_q4, 0.75, 1.5)`) for `Q4K`/`Q4_0`
+    /// projections (excluding sparse GeGLU `mlp_down` where column scaling degrades 256-elem Q4K blocks).
+    pub q4_scales: Arc<HashMap<String, Vec<f32>>>,
     /// Per-layer activation outlier ratio (`max_channel_abs / global_rms`); higher = more sensitive.
     pub outlier_scores: Arc<HashMap<String, f32>>,
     /// Keys promoted to `Q8_0` in `QuantMode::Mixed` (top outlier-heavy `mlp_down` projections).
@@ -35,6 +40,19 @@ pub struct CalibrationScales {
 impl CalibrationScales {
     pub fn get(&self, key: &str) -> Option<&[f32]> {
         self.scales.get(key).map(Vec::as_slice)
+    }
+
+    /// Return quantization-aware AWQ scales for `key`:
+    /// - `Q8_0`: full scales (`clamp(0.25..4.0)`), proven to improve `q8_0_cal` accuracy.
+    /// - `Q4K` / `Q4_0`: dampened scales (`clamp(0.75..1.5)`) to avoid blowing up 4-bit sub-block
+    ///   dynamic range; returns `None` for sparse GeGLU `mlp_down` (top-35% outliers are already
+    ///   promoted to `Q8_0` in `Mixed` mode).
+    pub fn get_for_quant(&self, key: &str, quant_mode: QuantMode) -> Option<&[f32]> {
+        match quant_mode {
+            QuantMode::None => None,
+            QuantMode::Q8_0 | QuantMode::Mixed => self.scales.get(key).map(Vec::as_slice),
+            QuantMode::Q4K | QuantMode::Q4_0 => self.q4_scales.get(key).map(Vec::as_slice),
+        }
     }
 
     pub fn is_promoted_to_q8(&self, key: &str) -> bool {
@@ -145,11 +163,14 @@ impl CalibrationCollector {
     }
 
     /// Convert accumulated channel RMS statistics into AWQ diagonal scales `s_j = (rms_j / mean_rms)^alpha`
-    /// and rank `mlp_down` outlier ratios to promote the top-35% most sensitive `down_proj` layers to `Q8_0`.
+    /// (plus gentle 4-bit-safe scales for `Q4K`/`Q4_0`) and rank `mlp_down` outlier ratios to promote
+    /// the top-35% most sensitive `down_proj` layers to `Q8_0`.
     pub fn finish(&self, alpha: f64) -> CalibrationScales {
         let mut out = HashMap::with_capacity(self.sum_sq.len());
+        let mut q4_out = HashMap::with_capacity(self.sum_sq.len());
         let mut outlier_scores = HashMap::with_capacity(self.sum_sq.len());
         let mut down_scores: Vec<(String, f32)> = Vec::new();
+        let alpha_q4 = (alpha * 0.25).clamp(0.0, 0.15);
         for (key, sq) in &self.sum_sq {
             let n = (*self.counts.get(key).unwrap_or(&0)).max(1) as f64;
             let rms: Vec<f64> = sq.iter().map(|&s| (s / n).sqrt().max(1e-6)).collect();
@@ -157,7 +178,8 @@ impl CalibrationCollector {
             let peak = *self.max_abs.get(key).unwrap_or(&mean_rms);
             let score = (peak / mean_rms) as f32;
             outlier_scores.insert(key.clone(), score);
-            if key.ends_with(".mlp_down") {
+            let is_mlp_down = key.ends_with(".mlp_down");
+            if is_mlp_down {
                 down_scores.push((key.clone(), score));
             }
             let scales: Vec<f32> = rms
@@ -165,6 +187,13 @@ impl CalibrationCollector {
                 .map(|&r| ((r / mean_rms).powf(alpha)).clamp(0.25, 4.0) as f32)
                 .collect();
             out.insert(key.clone(), scales);
+            if !is_mlp_down && alpha_q4 > 0.0 {
+                let q4_s: Vec<f32> = rms
+                    .iter()
+                    .map(|&r| ((r / mean_rms).powf(alpha_q4)).clamp(0.75, 1.5) as f32)
+                    .collect();
+                q4_out.insert(key.clone(), q4_s);
+            }
         }
         down_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let promote_n = (down_scores.len() * 35 + 99) / 100;
@@ -175,6 +204,7 @@ impl CalibrationCollector {
             .collect();
         CalibrationScales {
             scales: Arc::new(out),
+            q4_scales: Arc::new(q4_out),
             outlier_scores: Arc::new(outlier_scores),
             promoted_to_q8: Arc::new(promoted_to_q8),
         }

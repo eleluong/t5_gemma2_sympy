@@ -11,12 +11,23 @@ use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
 use crate::kv_cache::EncoderDecoderCache;
 use crate::quant::{LinearLayer, QuantMode};
 
-/// Live GPU VRAM currently allocated by the backend (Metal `current_allocated_size()`).
+/// Live GPU VRAM currently allocated/used by the backend:
+/// - Metal: `current_allocated_size()` (process-local Metal buffer allocations).
+/// - CUDA: `total - free` from `cuMemGetInfo` (device-wide live VRAM usage).
 /// Returns `None` on CPU or backends without a live allocation query.
 pub fn gpu_allocated_bytes(device: &Device) -> Option<usize> {
     #[cfg(feature = "metal")]
     if let Device::Metal(m) = device {
         return Some(m.metal_device().current_allocated_size());
+    }
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(c) = device {
+        let _ = c.cuda_stream().context().bind_to_thread();
+        if let Ok((free, total)) =
+            candle_core::cuda_backend::cudarc::driver::result::mem_get_info()
+        {
+            return Some(total.saturating_sub(free));
+        }
     }
     let _ = device;
     None

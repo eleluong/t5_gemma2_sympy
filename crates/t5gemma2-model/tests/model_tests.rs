@@ -1329,6 +1329,20 @@ fn test_awq_calibration_scales_and_quantized_parity() {
     // 2 encoder layers * 3 (pre_attn, pre_mlp, mlp_down) + 2 decoder layers * 3 + 1 decoder.final_norm = 13 scale entries.
     assert_eq!(scales.len(), 13);
 
+    // Verify quantization-aware AWQ scale routing:
+    // Q8_0 gets full scales everywhere; Q4K gets dampened [0.75, 1.5] scales on pre_attn/pre_mlp
+    // and skips sparse GeGLU mlp_down.
+    assert!(scales
+        .get_for_quant("encoder.layers.0.mlp_down", t5gemma2_model::QuantMode::Q8_0)
+        .is_some());
+    assert!(scales
+        .get_for_quant("encoder.layers.0.mlp_down", t5gemma2_model::QuantMode::Q4K)
+        .is_none());
+    let q4_mlp = scales
+        .get_for_quant("encoder.layers.0.pre_mlp", t5gemma2_model::QuantMode::Q4K)
+        .expect("q4_scales should exist for pre_mlp");
+    assert!(q4_mlp.iter().all(|&s| (0.75..=1.5).contains(&s)));
+
     let enc_ids = Tensor::from_vec(vec![2u32, 10, 15, 22, 1], (1, 5), &dev).unwrap();
     let dec_ids = Tensor::from_vec(vec![2u32, 5, 8, 12], (1, 4), &dev).unwrap();
     let dense_logits = dense
@@ -1337,13 +1351,13 @@ fn test_awq_calibration_scales_and_quantized_parity() {
         .to_vec3::<f32>()
         .unwrap();
 
-    let vb_q8 = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+    let vb_q8 = VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev);
     let q8_cal = T5Gemma2ForConditionalGeneration::load_with_options(
-        cfg,
+        cfg.clone(),
         LoadOptions {
             compute_type: ComputeType::Q8_0,
             load_vision: false,
-            calibration: Some(scales),
+            calibration: Some(scales.clone()),
             ..Default::default()
         },
         vb_q8,
@@ -1358,6 +1372,29 @@ fn test_awq_calibration_scales_and_quantized_parity() {
     for t in 0..4 {
         for (a, b) in dense_logits[0][t].iter().zip(q8_logits[0][t].iter()) {
             assert_close(*a, *b, 0.08);
+        }
+    }
+
+    let vb_mixed = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+    let mixed_cal = T5Gemma2ForConditionalGeneration::load_with_options(
+        cfg,
+        LoadOptions {
+            compute_type: ComputeType::Mixed,
+            load_vision: false,
+            calibration: Some(scales),
+            ..Default::default()
+        },
+        vb_mixed,
+    )
+    .unwrap();
+    let mixed_logits = mixed_cal
+        .forward(&enc_ids, None, None, &dec_ids, None)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    for t in 0..4 {
+        for (a, b) in dense_logits[0][t].iter().zip(mixed_logits[0][t].iter()) {
+            assert_close(*a, *b, 0.12);
         }
     }
 }

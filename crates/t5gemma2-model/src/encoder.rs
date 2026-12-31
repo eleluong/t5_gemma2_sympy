@@ -158,22 +158,7 @@ impl T5Gemma2EncoderLayer {
         target_device: &Device,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let attn_scales = if quant_mode.is_quantized() {
-            calibration.and_then(|c| c.get(&format!("encoder.layers.{layer_idx}.pre_attn")))
-        } else {
-            None
-        };
-        let mlp_scales = if quant_mode.is_quantized() {
-            calibration.and_then(|c| c.get(&format!("encoder.layers.{layer_idx}.pre_mlp")))
-        } else {
-            None
-        };
         let down_key = format!("encoder.layers.{layer_idx}.mlp_down");
-        let down_scales = if quant_mode.is_quantized() {
-            calibration.and_then(|c| c.get(&down_key))
-        } else {
-            None
-        };
         let layer_type = config.layer_type(layer_idx);
         let (attn_quant, gate_up_quant, down_quant) = if matches!(quant_mode, QuantMode::Mixed) {
             let is_sensitive = layer_idx == 0
@@ -186,6 +171,13 @@ impl T5Gemma2EncoderLayer {
         } else {
             (quant_mode, quant_mode, quant_mode)
         };
+        let attn_scales = calibration.and_then(|c| {
+            c.get_for_quant(&format!("encoder.layers.{layer_idx}.pre_attn"), attn_quant)
+        });
+        let mlp_scales = calibration.and_then(|c| {
+            c.get_for_quant(&format!("encoder.layers.{layer_idx}.pre_mlp"), gate_up_quant)
+        });
+        let down_scales = calibration.and_then(|c| c.get_for_quant(&down_key, down_quant));
         let self_attn = T5Gemma2SelfAttention::load(
             config,
             layer_idx,
