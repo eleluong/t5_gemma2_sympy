@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from adaptive_rollout_mining import filter_round2_seeds, merge_round_rollouts  # noqa: E402
 from build_posttrain_datasets import (  # noqa: E402
     build_arm_a_dpo_pairs,
     build_arm_b_rft_dataset,
@@ -122,6 +123,43 @@ class TestAccuracyJumpPipeline(unittest.TestCase):
         self.assertEqual(sel["valid_count"], 3)
         self.assertEqual(sel["vote_count"], 2)
         self.assertIn("10", sel["prediction"])
+
+
+    def test_adaptive_rollout_filter_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            seeds_p = td_p / "seeds.jsonl"
+            r1_p = td_p / "r1.jsonl"
+            r2_seeds_p = td_p / "r2_seeds.jsonl"
+            r2_p = td_p / "r2.jsonl"
+            merged_p = td_p / "merged.jsonl"
+
+            seeds = [
+                {"id": "easy1", "prompt": "2+2", "task_type": "sympy_solve", "lang": "en", "expected_repr": "4", "eval_mode": "expr_eq"},
+                {"id": "hard1", "prompt": "3*5", "task_type": "sympy_solve", "lang": "vi", "expected_repr": "15", "eval_mode": "expr_eq"},
+            ]
+            seeds_p.write_text("\n".join(json.dumps(s) for s in seeds), encoding="utf-8")
+            r1 = [
+                {"id": "easy1", "sample_idx": 0, "is_greedy": True, "prediction": "import sympy as sp\nresult = sp.Integer(4)"},
+                {"id": "easy1", "sample_idx": 1, "is_greedy": False, "prediction": "import sympy as sp\nresult = sp.Integer(5)"},
+                {"id": "hard1", "sample_idx": 0, "is_greedy": True, "prediction": "import sympy as sp\nresult = sp.Integer(99)"},
+                {"id": "hard1", "sample_idx": 1, "is_greedy": False, "prediction": "import sympy as sp\nresult = sp.Integer(98)"},
+            ]
+            r1_p.write_text("\n".join(json.dumps(x) for x in r1), encoding="utf-8")
+
+            fstats = filter_round2_seeds(seeds_p, r1_p, r2_seeds_p, workers=1)
+            self.assertEqual(fstats["round2_seeds"], 1)
+            self.assertAlmostEqual(fstats["skipped_round2_pct"], 50.0)
+
+            r2 = [
+                {"id": "hard1", "sample_idx": 0, "is_greedy": False, "prediction": "import sympy as sp\nresult = sp.Integer(15)"},
+            ]
+            r2_p.write_text("\n".join(json.dumps(x) for x in r2), encoding="utf-8")
+            mstats = merge_round_rollouts(r1_p, r2_p, merged_p, k1=2)
+            self.assertEqual(mstats["merged_rows"], 5)
+            merged_rows = [json.loads(l) for l in merged_p.read_text().splitlines() if l.strip()]
+            self.assertEqual(merged_rows[-1]["sample_idx"], 2)
+            self.assertFalse(merged_rows[-1]["is_greedy"])
 
 
 if __name__ == "__main__":
