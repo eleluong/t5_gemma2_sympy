@@ -386,6 +386,12 @@ def main() -> None:
             if not code or "import sympy" not in code or "result" not in code:
                 dropped["invalid_code"] += 1
                 continue
+            if str(r.get("expected_repr", "")).strip() in {"None", "nan", "zoo"}:
+                dropped["bad_expected_repr"] += 1
+                continue
+            # Strip stray debug print(...) lines without altering SymPy logic
+            if "print(" in code:
+                code = "\n".join(ln for ln in code.splitlines() if not re.match(r"^\s*print\s*\(", ln)).strip()
             dh, ph = dedup_hash(r), problem_hash(r)
             if dh in excl_d or ph in excl_p:
                 dropped["leakage_excluded"] += 1
