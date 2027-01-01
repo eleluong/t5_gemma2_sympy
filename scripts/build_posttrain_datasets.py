@@ -91,7 +91,7 @@ def select_best_passing_candidate(
     def _rank_key(c: dict[str, Any]) -> tuple[int, int, float, float]:
         res = c["verify"]
         clean = 1 if res.get("verify_anti_shortcut_ok", True) else 0
-        cf = 1 if res.get("counterfactual_sensitive", True) else 0
+        cf = 1 if res.get("counterfactual_ok", True) else 0
         qual = symbolic_quality_score(c["text"])
         dist_med = abs(len(c["text"]) - median_len)
         return (-clean, -cf, -qual, dist_med)

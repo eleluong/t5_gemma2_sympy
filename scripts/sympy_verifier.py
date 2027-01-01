@@ -663,6 +663,19 @@ def _canonical_set_items(val: Any, sp: Any) -> list[Any]:
 
 
 def _sets_equiv(res: Any, exp: Any, sp: Any) -> bool:
+    # Delegate non-finite SymPy Sets (Interval, Union, Complement, ImageSet) or
+    # Relationals/Booleans to _ineq_equiv (.as_set() + symmetric_difference == EmptySet).
+    def _is_nonfinite_set_or_rel(v: Any) -> bool:
+        if hasattr(sp, "Set") and isinstance(v, sp.Set) and not isinstance(v, sp.FiniteSet):
+            return True
+        if hasattr(sp, "Relational") and isinstance(v, sp.Relational):
+            return True
+        if hasattr(sp, "logic") and isinstance(v, sp.logic.boolalg.Boolean) and not isinstance(v, sp.logic.boolalg.BooleanAtom):
+            return True
+        return False
+
+    if _is_nonfinite_set_or_rel(res) or _is_nonfinite_set_or_rel(exp):
+        return _ineq_equiv(res, exp, sp)
     try:
         r_items = _canonical_set_items(res, sp)
         e_items = _canonical_set_items(exp, sp)
@@ -1211,6 +1224,9 @@ def _persistent_worker_loop(req_conn: Any) -> None:
 
     base_sp_vars = dict(vars(sp))
     base_syms = _build_base_syms(sp)
+    # Signal readiness AFTER cold-starting Python and importing SymPy so the first
+    # task's timeout_s budget is never consumed by worker startup.
+    req_conn.send("READY")
 
     while True:
         try:
@@ -1290,6 +1306,12 @@ class _WorkerSlot:
         self.proc = self.ctx.Process(target=_persistent_worker_loop, args=(child_conn,), daemon=True)
         self.proc.start()
         child_conn.close()
+        # Wait for worker to finish importing SymPy before accepting timed jobs
+        if self.parent_conn.poll(30.0):
+            try:
+                _ = self.parent_conn.recv()
+            except Exception:  # noqa: BLE001
+                pass
 
     def close(self) -> None:
         try:

@@ -35,7 +35,7 @@ except ImportError:
     AsyncOpenAI = None  # type: ignore[assignment,misc]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sympy_verifier import load_jsonl, normalize_code, verify_sympy_code  # noqa: E402
+from sympy_verifier import load_jsonl, normalize_code, strip_python_comments, verify_sympy_code  # noqa: E402
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -117,6 +117,8 @@ async def run_eval(args: argparse.Namespace) -> None:
     client: AsyncOpenAI | None = None
     if (not args.no_llm_judge) and base_url and api_key:
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=60.0)
+    elif not args.no_llm_judge:
+        print("[WARN] LLM judge skipped: BASE_URL or API_KEY missing in .env / environment.", flush=True)
     sem = asyncio.Semaphore(args.concurrency)
 
     n = 0
@@ -177,7 +179,7 @@ async def run_eval(args: argparse.Namespace) -> None:
         if style:
             by_style[style]["n"] += 1
 
-        if normalize_code(pred) == normalize_code(target):
+        if normalize_code(strip_python_comments(pred)) == normalize_code(strip_python_comments(target)):
             exact_match += 1
 
         record: dict[str, Any] = {
@@ -202,6 +204,9 @@ async def run_eval(args: argparse.Namespace) -> None:
             elif task_type == "sympy_verify_step":
                 eval_mode = "exact"
                 require_sp = True
+            elif task_type == "sympy_word_problem":
+                eval_mode = gold.get("eval_mode", "expr_eq")
+                require_sp = True
             else:
                 eval_mode = gold.get("eval_mode", "expr_eq")
                 require_sp = False
@@ -212,6 +217,7 @@ async def run_eval(args: argparse.Namespace) -> None:
                 eval_mode=eval_mode,
                 timeout_s=args.timeout,
                 require_sympy_verify=require_sp,
+                check_counterfactual=(eval_mode == "bool_eq"),
             )
             if res["caret_error"]:
                 caret_errors += 1
@@ -287,7 +293,10 @@ async def run_eval(args: argparse.Namespace) -> None:
     print(f"Evaluated:            {n}")
     print(f"Overall Pass:         {overall_pass}/{n} ({pct(overall_pass, n)})")
     print(f"Mechanical Pass:      {mech_pass}/{mech_total} ({pct(mech_pass, mech_total)})")
-    print(f"LLM-Judge Pass:       {judge_pass}/{judge_total} ({pct(judge_pass, judge_total)})")
+    if judge_total > 0 and client is None:
+        print(f"LLM-Judge Pass:       SKIPPED (0/{judge_total} — pass .env BASE_URL/API_KEY to grade)")
+    else:
+        print(f"LLM-Judge Pass:       {judge_pass}/{judge_total} ({pct(judge_pass, judge_total)})")
     print(f"AST Syntax Valid:     {syntax_ok}/{mech_total + (judge_total if args.llm_judge_fallback else 0)}")
     print(f"SymPy Exec Valid:     {exec_ok}/{mech_total + (judge_total if args.llm_judge_fallback else 0)}")
     print(f"Exact Match:          {exact_match}/{n} ({pct(exact_match, n)})")
@@ -382,6 +391,7 @@ async def run_eval(args: argparse.Namespace) -> None:
             "mech_total": mech_total,
             "judge_pass": judge_pass,
             "judge_total": judge_total,
+            "llm_judge_ran": bool(client is not None and judge_total > 0),
             "exact_match": exact_match,
             "caret_errors": caret_errors,
             "by_lang": dict(by_lang),
@@ -403,7 +413,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tasks", type=Path, required=True)
     parser.add_argument("--preds", type=Path, required=True)
-    parser.add_argument("--out-report", type=Path, default=None)
+    parser.add_argument("--out", "--out-report", dest="out_report", type=Path, default=None)
     parser.add_argument("--compare", type=Path, default=None, help="Optional baseline report JSON to print side-by-side deltas")
     parser.add_argument("--model", type=str, default="unknown")
     parser.add_argument("--checkpoint-sha", type=str, default="unknown")

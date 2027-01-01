@@ -162,5 +162,25 @@ class TestAccuracyJumpPipeline(unittest.TestCase):
             self.assertFalse(merged_rows[-1]["is_greedy"])
 
 
+    def test_verifier_cold_start_no_timeout_and_set_eq_interval(self) -> None:
+        # Cold-start worker must finish importing SymPy before timeout_s starts ticking
+        res1 = verify_sympy_code(
+            "import sympy as sp\nresult = sp.Integer(pow(17, 4, 100)) * sp.Integer(7)",
+            expected_repr="147",
+            eval_mode="expr_eq",
+            timeout_s=1.5,
+        )
+        self.assertEqual(res1["verdict"], "PASS", f"Unexpected cold-start failure: {res1}")
+
+        # set_eq must recognize Relational And(x > 2, x < 3) == Interval.open(2, 3)
+        res2 = verify_sympy_code(
+            "import sympy as sp\nx = sp.Symbol('x', real=True)\nresult = sp.And(x > 2, x < 3)",
+            expected_repr="Interval.open(2, 3)",
+            eval_mode="set_eq",
+            timeout_s=3.0,
+        )
+        self.assertEqual(res2["verdict"], "PASS", f"set_eq failed on Relational vs Interval: {res2}")
+
+
 if __name__ == "__main__":
     unittest.main()
