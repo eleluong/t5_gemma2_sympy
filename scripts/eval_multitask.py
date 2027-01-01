@@ -48,7 +48,11 @@ def extract_json_object(text: str) -> dict[str, Any]:
         end = s.rfind("}")
         if start != -1 and end != -1 and end > start:
             s = s[start : end + 1]
-    return json.loads(s)
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        repaired = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", s)
+        return json.loads(repaired)
 
 
 async def judge_one(

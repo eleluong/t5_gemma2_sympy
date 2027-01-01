@@ -209,19 +209,24 @@ def rebalance_rows(
     vi_target_share: float = 0.60,
     task_shares: dict[str, float] | None = None,
     target_total: int | None = None,
+    keep_all_clean: bool = True,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Enforce programmatic cap, failure-weighted task balance, and 60/40 VI/EN quota."""
+    """Enforce programmatic cap without throwing away clean non-template training rows.
+
+    When `keep_all_clean=True` (default), keeps ALL clean non-template rows and caps
+    only repetitive programmatic templates at `<= max_prog_share`, while lightly
+    upsampling starved weak tasks (`sympy_word_problem`, `sympy_verify_step`) instead
+    of discarding thousands of clean `solve`/`verify_solution` rows.
+    """
     rng = random.Random(seed)
     shares = task_shares or DEFAULT_TASK_SHARES
 
-    # Separate natural vs programmatic rows
     nat_rows = [r for r in rows if not is_repetitive_prog_template(r)]
     prog_rows = [r for r in rows if is_repetitive_prog_template(r)]
     rng.shuffle(nat_rows)
     rng.shuffle(prog_rows)
 
-    # Cap programmatic rows so prog / (nat + prog) <= max_prog_share
     if max_prog_share <= 0.0:
         max_prog = 0
     elif max_prog_share >= 1.0:
@@ -231,40 +236,41 @@ def rebalance_rows(
     kept_prog = prog_rows[:max_prog]
     pool = nat_rows + kept_prog
 
-    # Group by (task_type, lang)
-    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for r in pool:
-        buckets[(r.get("task_type", "sympy_solve"), r.get("lang", "en"))].append(r)
-    for k in buckets:
-        rng.shuffle(buckets[k])
+    if keep_all_clean and target_total is None:
+        selected = list(pool)
+    else:
+        buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for r in pool:
+            buckets[(r.get("task_type", "sympy_solve"), r.get("lang", "en"))].append(r)
+        for k in buckets:
+            rng.shuffle(buckets[k])
 
-    total_budget = target_total if target_total is not None else len(pool)
-    selected: list[dict[str, Any]] = []
-    used_ids: set[str] = set()
+        total_budget = target_total if target_total is not None else len(pool)
+        selected = []
+        used_ids: set[str] = set()
 
-    for tt, share in shares.items():
-        tt_budget = max(1, int(round(total_budget * share)))
-        vi_budget = int(round(tt_budget * vi_target_share))
-        en_budget = tt_budget - vi_budget
+        for tt, share in shares.items():
+            tt_budget = max(1, int(round(total_budget * share)))
+            vi_budget = int(round(tt_budget * vi_target_share))
+            en_budget = tt_budget - vi_budget
 
-        vi_cands = buckets[(tt, "vi")]
-        en_cands = buckets[(tt, "en")]
-        take_vi = vi_cands[:vi_budget]
-        take_en = en_cands[:en_budget]
+            vi_cands = buckets[(tt, "vi")]
+            en_cands = buckets[(tt, "en")]
+            take_vi = vi_cands[:vi_budget]
+            take_en = en_cands[:en_budget]
 
-        # Backfill from the other language only if one bucket is short
-        short_vi = vi_budget - len(take_vi)
-        short_en = en_budget - len(take_en)
-        if short_vi > 0:
-            take_en = en_cands[: en_budget + short_vi]
-        elif short_en > 0:
-            take_vi = vi_cands[: vi_budget + short_en]
+            short_vi = vi_budget - len(take_vi)
+            short_en = en_budget - len(take_en)
+            if short_vi > 0:
+                take_en = en_cands[: en_budget + short_vi]
+            elif short_en > 0:
+                take_vi = vi_cands[: vi_budget + short_en]
 
-        for r in take_vi + take_en:
-            rid = str(r.get("id", id(r)))
-            if rid not in used_ids:
-                used_ids.add(rid)
-                selected.append(r)
+            for r in take_vi + take_en:
+                rid = str(r.get("id", id(r)))
+                if rid not in used_ids:
+                    used_ids.add(rid)
+                    selected.append(r)
 
     rng.shuffle(selected)
     prog_final = sum(1 for r in selected if is_repetitive_prog_template(r))
@@ -273,6 +279,7 @@ def rebalance_rows(
         "input_total": len(rows),
         "input_prog": len(prog_rows),
         "output_total": len(selected),
+        "keep_all_clean": keep_all_clean,
         "output_prog_share_pct": round(100.0 * prog_final / max(1, len(selected)), 2),
         "output_vi_share_pct": round(100.0 * vi_final / max(1, len(selected)), 2),
         "by_task": dict(Counter(r.get("task_type", "unknown") for r in selected)),
@@ -288,14 +295,18 @@ def build_hard_anneal_subset(
     replay_share: float = 0.18,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Build Stage 2 hard-focus annealing split (L3/L4/L5 + weak tasks + VI + 15-20% replay)."""
+    """Build Stage 2 hard-focus annealing split (L3/L4/L5 + weak tasks + ALL prose + 15-20% replay)."""
     rng = random.Random(seed)
+    prose_rows = [r for r in train_rows if r.get("task_type") in PROSE_SET]
     hard_focus = [
         r
         for r in train_rows
-        if r.get("complexity") in {"L3_constrained", "L4_synthesis", "L5_extreme"}
-        or r.get("task_type") in {"sympy_word_problem", "sympy_verify_step", "sympy_latex_to_sympy", "sympy_fix"}
-        or r.get("prompt_style") == "natural_sympy_prefix"
+        if r.get("task_type") not in PROSE_SET
+        and (
+            r.get("complexity") in {"L3_constrained", "L4_synthesis", "L5_extreme"}
+            or r.get("task_type") in {"sympy_word_problem", "sympy_verify_step", "sympy_latex_to_sympy", "sympy_fix"}
+            or r.get("prompt_style") == "natural_sympy_prefix"
+        )
     ]
     strong_replay = [
         r
@@ -305,7 +316,9 @@ def build_hard_anneal_subset(
     rng.shuffle(hard_focus)
     rng.shuffle(strong_replay)
     n_replay = int((replay_share / max(1e-6, 1.0 - replay_share)) * len(hard_focus))
-    out = hard_focus + strong_replay[:n_replay]
+    # Preserve ALL prose rows in Stage 2 (upsampled 2x if small) so annealing never overwrites prose mode!
+    prose_keep = prose_rows * 2 if (prose_rows and len(prose_rows) < 0.12 * len(hard_focus)) else prose_rows
+    out = hard_focus + strong_replay[:n_replay] + prose_keep
     rng.shuffle(out)
     return out
 

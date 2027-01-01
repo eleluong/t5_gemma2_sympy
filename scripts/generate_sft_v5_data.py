@@ -556,10 +556,48 @@ async def upgrade_cot_async(
 GROUNDED_PROSE_SYSTEM = (
     "You are a rigorous bilingual (EN/VI) mathematics tutor. "
     "You are given a math problem, its verified SymPy script, and the EXACT executed SymPy output. "
-    "Write a clear, concise, mathematically accurate explanation or worked solution in the requested language (<=220 words). "
-    "Use compact inline math ($...$) instead of multi-line display blocks so the response stays concise. "
+    "Write a clear, concise, mathematically accurate explanation or worked solution in the requested language (<=180 words). "
+    "Use compact inline math ($...$) instead of multi-line display blocks so the response stays concise and never truncates. "
     "CRITICAL: Every final value MUST match the executed SymPy output verbatim—never invent or alter numbers."
 )
+
+
+def format_grounded_prose_prompt(
+    task_type: str,
+    lang: str,
+    code: str,
+    executed_val: str,
+    problem: str = "",
+    variant: int = 0,
+) -> tuple[str, str]:
+    """Match benchmark_v3's diverse EN/VI prose prompt formats (ALWAYS including computed result!)."""
+    code_clean = code.strip()
+    val_clean = str(executed_val).strip()
+    if task_type == "sympy_explain":
+        if lang == "vi":
+            templates = [
+                (f"[task: sympy_explain | lang: vi]\nGiải thích ngắn gọn đoạn mã SymPy sau tính gì, các bước toán học chính và kết quả cuối cùng.\n\nMã SymPy:\n{code_clean}\n\nKết quả tính được:\n{val_clean}", "structured"),
+                (f"[task: sympy_explain | lang: vi]\nMã SymPy:\n{code_clean}\n\nKết quả tính được:\n{val_clean}", "structured"),
+                (f"Giải thích ngắn gọn đoạn mã SymPy sau tính gì, các bước toán học chính và kết quả cuối cùng.\n\nMã SymPy:\n{code_clean}\n\nKết quả tính được:\n{val_clean}", "headerless"),
+            ]
+        else:
+            templates = [
+                (f"[task: sympy_explain | lang: en]\nBriefly explain what the SymPy code computes, the key math steps, and the final result.\n\nSymPy Code:\n{code_clean}\n\nComputed Result:\n{val_clean}", "structured"),
+                (f"[task: sympy_explain | lang: en]\nSymPy Code:\n{code_clean}\n\nComputed Result:\n{val_clean}", "structured"),
+                (f"Briefly explain what the SymPy code computes, the key math steps, and the final result.\n\nSymPy Code:\n{code_clean}\n\nComputed Result:\n{val_clean}", "headerless"),
+            ]
+    else:
+        if lang == "vi":
+            templates = [
+                (f"[task: sympy_to_math_solution | lang: vi]\nViết lời giải toán tự nhiên từng bước từ mã SymPy và kết quả đã tính bên dưới.\n\nMã SymPy:\n{code_clean}\n\nKết quả tính được:\n{val_clean}", "structured"),
+                (f"Viết lời giải toán tự nhiên từng bước từ mã SymPy và kết quả đã tính bên dưới.\n\nMã SymPy:\n{code_clean}\n\nKết quả tính được:\n{val_clean}", "headerless"),
+            ]
+        else:
+            templates = [
+                (f"[task: sympy_to_math_solution | lang: en]\nWrite a clear, natural step-by-step math solution from the SymPy code and its computed result below.\n\nSymPy Code:\n{code_clean}\n\nComputed Result:\n{val_clean}", "structured"),
+                (f"Write a clear, natural step-by-step math solution from the SymPy code and its computed result below.\n\nSymPy Code:\n{code_clean}\n\nComputed Result:\n{val_clean}", "headerless"),
+            ]
+    return templates[variant % len(templates)]
 
 
 async def generate_grounded_prose_async(
@@ -588,20 +626,17 @@ async def generate_grounded_prose_async(
         task_type = "sympy_explain" if idx % 2 == 0 else "sympy_to_math_solution"
         prob = row.get("problem") or row.get("prompt") or ""
 
+        user_prompt, pstyle = format_grounded_prose_prompt(task_type, lang, code, executed_val, problem=prob, variant=idx)
         if task_type == "sympy_explain":
             if lang == "vi":
-                user_prompt = f"[task: sympy_explain | lang: vi]\nGiải thích đoạn mã SymPy sau và ý nghĩa kết quả của nó:\n```python\n{code}\n```"
-                llm_req = f"Language: Vietnamese (vi)\nExplain step-by-step what this SymPy code computes and state the exact verified result `{executed_val}`.\nCode:\n{code}"
+                llm_req = f"Language: Vietnamese (vi)\nExplain concisely (<=160 words) what this SymPy code computes and state the exact verified result `{executed_val}`.\nCode:\n{code}"
             else:
-                user_prompt = f"[task: sympy_explain | lang: en]\nExplain the following SymPy code and its mathematical result:\n```python\n{code}\n```"
-                llm_req = f"Language: English (en)\nExplain step-by-step what this SymPy code computes and state the exact verified result `{executed_val}`.\nCode:\n{code}"
+                llm_req = f"Language: English (en)\nExplain concisely (<=160 words) what this SymPy code computes and state the exact verified result `{executed_val}`.\nCode:\n{code}"
         else:
             if lang == "vi":
-                user_prompt = f"[task: sympy_to_math_solution | lang: vi]\nChuyển bài toán và mã SymPy sau thành lời giải toán học hoàn chỉnh:\nBài toán: {prob}\n```python\n{code}\n```"
-                llm_req = f"Language: Vietnamese (vi)\nWrite a concise worked math solution for the problem below, grounded on the SymPy code and exact verified result `{executed_val}`.\nProblem: {prob}\nCode:\n{code}"
+                llm_req = f"Language: Vietnamese (vi)\nWrite a concise worked math solution (<=180 words) grounded on the SymPy code and exact verified result `{executed_val}`.\nProblem: {prob}\nCode:\n{code}"
             else:
-                user_prompt = f"[task: sympy_to_math_solution | lang: en]\nConvert this problem and SymPy code into a complete worked mathematical solution:\nProblem: {prob}\n```python\n{code}\n```"
-                llm_req = f"Language: English (en)\nWrite a concise worked math solution for the problem below, grounded on the SymPy code and exact verified result `{executed_val}`.\nProblem: {prob}\nCode:\n{code}"
+                llm_req = f"Language: English (en)\nWrite a concise worked math solution (<=180 words) grounded on the SymPy code and exact verified result `{executed_val}`.\nProblem: {prob}\nCode:\n{code}"
 
         try:
             async with sem:
@@ -640,6 +675,7 @@ async def generate_grounded_prose_async(
             "target": prose,
             "expected_repr": executed_val,
             "eval_method": "llm_judge",
+            "prompt_style": pstyle,
             "preserve_prompt": True,
             "seed_source": "v5_grounded_prose",
         }
